@@ -1,0 +1,13 @@
+{
+  "name": "magpie-coze-home",
+  "version": "0.4.1",
+  "description": "在 Magpie 中登录扣子中国站账号，动态刷新全部可用模型且不写入网页主对话",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": "./index.mjs",
+  "files": ["index.mjs", "src", "README.md"],
+  "keywords": ["magpie", "opencode-plugin", "coze"],
+  "engines": { "node": ">=22.13" },
+  "dependencies": { "@coze/cli": "0.3.11" },
+  "scripts": { "test": "node --test" }
+}

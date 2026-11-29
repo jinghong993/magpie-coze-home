@@ -1,0 +1,129 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { inference, readInferenceModels } from "../src/inference.mjs";
+import { directModels, resolveProject, routeOfModel } from "../src/models.mjs";
+
+const signal = new AbortController().signal;
+const row = (id, name, extra = {}) => ({
+  model_id: id, show_name: name, model_name: name, input_types: [1, 2, 3], is_offline: false,
+  config_param: [{ name: "temperature" }, { name: "thinking_type" }, { name: "max_tokens" }], ...extra,
+});
+const projectRow = (id, name, extra = {}) => ({
+  name: id, display_name: name, capability: ["推理能力"], is_available: true,
+  has_model_access: true, is_pending_offline: false, ...extra,
+});
+
+test("latest existing project is the default direct-inference scope", async () => {
+  delete process.env.COZE_PROJECT_ID;
+  assert.equal(await resolveProject("scope-a", signal, {
+    listProjects: async () => [
+      { id: "7000000000000000001", name: "helper bot" },
+      { id: "7000000000000000002", name: "latest", type: "web", project_type: "general" },
+      { id: "7000000000000000003", name: "fallback" },
+    ],
+  }), "7000000000000000002");
+  process.env.COZE_PROJECT_ID = "1234";
+  try { assert.equal(await resolveProject("scope-b", signal), "1234"); }
+  finally { delete process.env.COZE_PROJECT_ID; }
+});
+
+test("catalog refreshes all accessible project models and merges low-cost direct models", async () => {
+  const calls = [];
+  const models = await directModels("access", signal, {
+    projectId: "123",
+    fetcher: async (url, init) => {
+      calls.push({ url, headers: init.headers, body: init.body });
+      if (url.endsWith("/get_vibe_project")) {
+        return Response.json({ code: 0, data: { project_info: {
+          project_type: 9, space_id: "7000000000000000009", project_id: 123,
+        } } });
+      }
+      if (url.endsWith("/v1/api/project/model_list")) {
+        return Response.json({ code: 0, model_list: [
+          projectRow("glm-5.3-flash", "GLM-5.3-Flash", {
+            capability: ["图片理解", "推理能力"],
+          }),
+          projectRow("seed-2.1-turbo-paid", "Doubao-Seed-2.1-turbo"),
+          projectRow("locked-model", "Locked", { has_model_access: false }),
+          projectRow("offline-model", "Offline", { is_pending_offline: true }),
+        ] });
+      }
+      return Response.json({ code: 0, data: { model_info_list: [
+        row("doubao-seed-2-1-turbo-260628", "Doubao-Seed-2.1-turbo"),
+        row("doubao-seed-2-0-pro-260215", "Doubao-Seed-2.0-pro"),
+        row("offline-model", "Offline", { is_offline: true }),
+      ] } });
+    },
+  });
+  assert.deepEqual([...models.keys()], [
+    "glm-5.3-flash",
+    "seed-2.1-turbo-paid",
+    "doubao-seed-2-0-pro-260215",
+  ]);
+  assert.equal(models.get("glm-5.3-flash").reasoning, true);
+  assert.equal(models.get("glm-5.3-flash").tool_call, false);
+  assert.equal(models.get("glm-5.3-flash").capabilities.toolcall, false);
+  assert.deepEqual(models.get("glm-5.3-flash").modalities.input, ["text"]);
+  assert.equal(models.get("doubao-seed-2-0-pro-260215").temperature, true);
+  assert.deepEqual(models.get("doubao-seed-2-0-pro-260215").modalities.input, ["text", "image", "file"]);
+  assert.equal(routeOfModel("glm-5.3-flash"), "project");
+  assert.equal(routeOfModel("doubao-seed-2-0-pro-260215"), "integration");
+  assert.match(calls[0].body, /"project_id":123/);
+  assert.match(calls[1].body, /"space_id":"7000000000000000009"/);
+  assert.equal(calls[2].headers["X-Coze-Project-Id"], "123");
+  assert.equal(calls[2].body, "{}");
+});
+
+test("enumeration and chat both carry the project authorization headers", async () => {
+  const seen = [];
+  await readInferenceModels({ access: "a", projectId: "p", signal, fetcher: async (url, init) => {
+    seen.push(init);
+    return Response.json({ code: 0, data: { model_info_list: [] } });
+  } });
+  assert.equal(seen[0].headers["X-Coze-Project-Id"], "p");
+  assert.equal(seen[0].headers["Authorization"], "Bearer a");
+});
+
+test("non-streaming request aggregates Coze SSE and keeps the full history", async () => {
+  const body = { model: "m", stream: false, temperature: 0.3, messages: [
+    { role: "system", content: "system" }, { role: "user", content: "old" },
+    { role: "assistant", content: "reply" }, { role: "user", content: "new" },
+  ] };
+  const response = await inference({ access: "a", projectId: "p", body, signal, fetcher: async (_url, init) => {
+    const sent = JSON.parse(init.body);
+    assert.equal(sent.stream, true);
+    assert.equal(sent.temperature, 0.3);
+    assert.deepEqual(sent.messages, body.messages);
+    const chunks = [
+      { choices: [{ delta: { role: "assistant", reasoning_content: "think" }, finish_reason: null }] },
+      { choices: [{ delta: { content: "answer" }, finish_reason: null }] },
+      { choices: [{ delta: {}, finish_reason: "stop" }] },
+    ];
+    return new Response(chunks.map(item => "data: " + JSON.stringify(item) + "\n\n").join("") + "data: [DONE]\n\n",
+      { headers: { "content-type": "text/event-stream" } });
+  } });
+  const data = await response.json();
+  assert.equal(data.choices[0].message.content, "answer");
+  assert.equal(data.choices[0].message.reasoning_content, "think");
+  assert.equal(data.choices[0].finish_reason, "stop");
+});
+
+test("streaming requests pass through a readable SSE response", async () => {
+  const response = await inference({ access: "a", projectId: "p", signal,
+    body: { model: "m", stream: true, messages: [{ role: "user", content: "new" }] },
+    fetcher: async () => new Response("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+      { headers: { "content-type": "text/event-stream" } }),
+  });
+  assert.match(response.headers.get("content-type"), /text\/event-stream/);
+  const text = await response.text();
+  assert.match(text, /"content":"ok"/);
+  assert.match(text, /data: \[DONE\]/);
+});
+
+test("an SSE error is surfaced instead of becoming an empty successful reply", async () => {
+  await assert.rejects(inference({ access: "a", projectId: "p", signal,
+    body: { model: "missing", stream: false, messages: [{ role: "user", content: "new" }] },
+    fetcher: async () => new Response("data: {\"error\":{\"code\":\"ErrNotFound\",\"message\":\"model not found\"}}\n\n",
+      { headers: { "content-type": "text/event-stream" } }),
+  }), { status: 400 });
+});
