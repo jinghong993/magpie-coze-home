@@ -9,7 +9,7 @@
 需要 Magpie 桌面版和 Node.js 22.13 或更新版本。在 PowerShell 中执行
 
 ```powershell
-& "$env:LOCALAPPDATA\Programs\magpie\magpie.com" plugin add github:<你的 GitHub 用户名>/magpie-coze-home
+& "$env:LOCALAPPDATA\Programs\magpie\magpie.com" plugin add github:jinghong993/magpie-coze-home
 ```
 
 重启 Magpie 后，在供应商列表里看到 **扣子直连**。
@@ -105,7 +105,7 @@ $reply.choices[0].message.content
 ## 从源码运行
 
 ```powershell
-git clone https://github.com/<你的 GitHub 用户名>/magpie-coze-home.git
+git clone https://github.com/jinghong993/magpie-coze-home.git
 Set-Location -LiteralPath magpie-coze-home
 npm.cmd ci --ignore-scripts
 npm.cmd test
