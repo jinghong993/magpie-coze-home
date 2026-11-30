@@ -1,97 +1,121 @@
 # Magpie 扣子直连插件
 
-在 Magpie 中使用扣子中国站账号登录，并读取当前账号、当前编程项目实际可用的官方模型。模型目录在每次执行 Magpie 的“重新获取模型”时重新读取，扣子以后新增且账号可用的模型会自动出现。
+在 Magpie 里用扣子中国站账号登录，读取该账号当前实际可用的官方模型，并通过 Magpie 的 OpenAI 兼容网关调用它们。模型目录每次刷新都重新读取扣子接口，扣子以后新增且账号可用的模型会自动出现，不需要改插件。
 
-## 使用
+推理走扣子编程项目里的一次性会话，不在扣子首页新建对话。
 
-1. 在 Magpie 的 **扣子直连** 供应商中选择 **扣子账号（浏览器登录）**。
-2. 在扣子官方页面确认 Coze CLI 授权。Magpie 会保存并刷新 OAuth 登录。
-3. 点击“重新获取模型”。目录来自扣子官方项目模型接口，会自动过滤无权限、已下线或待下线模型。
+## 安装
 
-当前示例账号会返回类似以下模型：
+需要 Magpie 桌面版和 Node.js 22.13 或更新版本。在 PowerShell 中执行
 
-- `coze-home/glm-5.3-flash`
-- `coze-home/glm5.1`
-- `coze-home/kimi-k2.7-code`
-- `coze-home/deepseek-v4.1-flash-1017`
-- `coze-home/deepseek-v4-pro-0813`
-- `coze-home/deepseek-v4-flash-0731`
-- `coze-home/seed-2.1-pro`
-- `coze-home/seed-2.1-turbo-paid`
-- `coze-home/ali_qwen3.7_plus`
-- `coze-home/openai_qwen3.7-max`
-- `coze-home/minimax-m3`
+```powershell
+& "$env:LOCALAPPDATA\Programs\magpie\magpie.com" plugin add github:jinghong993/magpie-coze-home
+```
 
-目录还会合并旧的低开销直连模型，例如 `doubao-seed-2-0-pro-260215`。模型 ID、显示名称和权限均以扣子实时返回为准，不是写死的固定表。
+重启 Magpie 后，在供应商列表里看到 **扣子直连**。
 
-终端也可以重新登录或刷新模型：
+安装时可能出现一行 `Blocked 1 postinstall`，指向 `@coze/cli`。这是 bun 默认不执行依赖包的安装脚本。该脚本只打印一段官方 CLI 的使用提示，插件不使用它，忽略即可。
+
+## 登录
+
+1. 在 Magpie 的 **扣子直连** 中选择 **扣子账号（浏览器登录）**。
+2. Magpie 打开扣子官方授权页，用你自己的扣子账号确认授权。
+3. 授权完成后 Magpie 自动保存登录状态，并在 token 到期前用官方 refresh token 续期。
+
+登录凭据只保存在你本机的 Magpie 配置目录，插件不上传任何信息。
+
+## 获取模型
+
+点击 **重新获取模型**。目录来自扣子官方的项目模型接口，插件会过滤无权限、已下线和待下线的模型，并保留旧的低开销直连模型。返回的模型 ID、显示名称和权限都以扣子实时结果为准，不是写死的清单。
+
+终端也可以完成同样的事情
 
 ```powershell
 & "$env:LOCALAPPDATA\Programs\magpie\magpie.com" plugin login coze-home
 & "$env:LOCALAPPDATA\Programs\magpie\magpie.com" provider models coze-home
 ```
 
-## 不写入首页对话
+账号可用模型取决于扣子当前给你的权限，不同账号看到的列表不同。
 
-扩展模型通过扣子编程项目中的一次性 Ask 会话调用，不调用扣子首页的 `/api/coze_claw/message/chat`：
+## 需要扣子编程项目
 
-1. 为本次请求创建一个临时 Ask 会话。
-2. 通过官方项目历史接口取得该会话的上下文 ID。
-3. 将临时会话模型切换到 Magpie 中选中的官方模型。
-4. 读取完整 SSE 回复。
-5. 无论成功、失败还是取消，都删除临时会话。
+模型目录和推理都以一个扣子编程项目作为授权范围。插件默认使用你账号里最近更新的编程项目，不会改动已有项目内容。
 
-该过程不会读取、修改或追加首页主对话。编程项目里的临时会话只在请求期间存在。
+如果账号下没有编程项目，插件会提示而不自动新建，因为创建项目可能消耗你账号里的资源。任选一种方式解决
 
-旧版 Doubao Integration 模型仍走低开销直连通道，支持完整的 OpenAI 消息历史以及文本、图片和文件输入。通过一次性 Ask 会话提供的扩展模型目前接收文本聊天记录，不启用客户端函数调用。
+- 在扣子网页新建一个编程项目。
+- 指定现有项目 ID。
+
+```powershell
+$env:COZE_PROJECT_ID = "<你的扣子编程项目 ID>"
+```
+
+- 允许插件代建一个 `general` 类型的项目。
+
+```powershell
+$env:COZE_AUTO_CREATE_PROJECT = "1"
+```
+
+设置环境变量后需要重启 Magpie。
 
 ## 网关调用
 
 ```powershell
 $body = @{
-    model = 'coze-home/glm-5.3-flash'
+    model = "coze-home/glm-5.3-flash"
     messages = @(
-        @{ role = 'system'; content = '用中文回答' }
-        @{ role = 'user'; content = '你好' }
+        @{ role = "system"; content = "用中文回答" }
+        @{ role = "user"; content = "你好" }
     )
     stream = $false
 } | ConvertTo-Json -Depth 8
 
-$reply = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:3425/v1/chat/completions' `
-    -ContentType 'application/json; charset=utf-8' `
+$reply = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:3425/v1/chat/completions" `
+    -ContentType "application/json; charset=utf-8" `
     -Body ([Text.Encoding]::UTF8.GetBytes($body))
 $reply.choices[0].message.content
 ```
 
-如果启用了 Magpie 网关密钥，请按 Magpie 设置添加 `Authorization: Bearer <网关密钥>`。
+启用 Magpie 网关密钥时，按 Magpie 设置添加 `Authorization: Bearer <网关密钥>`。
 
-## 项目范围
+## 不写入首页对话
 
-插件默认选择当前账号最近更新的扣子编程项目，不会新建项目。也可以指定项目：
+扣子首页的模型走首页会话，会留下记录。本插件改用扣子编程项目的 Ask 通道，请求期间临时建一个会话，用完立刻删除
+
+1. 在编程项目里创建一个临时会话。
+2. 通过项目历史接口取得该会话的上下文 ID。
+3. 把临时会话的模型切换成你在 Magpie 里选中的模型。
+4. 读取完整回复，支持流式与非流式。
+5. 成功、失败或取消都会删除临时会话。
+
+首页主对话不会被读取、修改或追加。编程项目里的临时会话只在一次请求期间存在，失败请求同样会被清理。
+
+通过临时会话提供的模型目前接收文本聊天内容，不启用客户端函数调用。旧版低开销直连模型支持完整消息历史以及文本、图片和文件输入。
+
+## 常见问题
+
+模型列表只有一两个。你的账号在扣子编程项目里只开放了这些模型，或者登录状态已过期。先重新登录，再点一次 **重新获取模型**。
+
+提示模型额度不足。扣子把账号级失败放在 HTTP 200 的响应里返回，插件会把它翻译成 429 并显示扣子原始原因。这表示当前扣子账号没有可用积分或权益，需要在扣子充值或换用有额度的账号，与 Magpie 和本机网络无关。
+
+提示登录状态已失效。在 Magpie 的扣子直连里重新登录。
+
+请求超时或连接失败。确认本机可以访问 `www.coze.cn`、`code.coze.cn` 和 `integration.coze.cn`。插件会把这几个域名加入 `NO_PROXY`，避免失效的本地代理在请求到达扣子之前拦截它们。
+
+## 从源码运行
 
 ```powershell
-$env:COZE_PROJECT_ID = '<你的扣子编程项目 ID>'
-```
-
-扣子账号必须至少拥有一个编程项目。模型列表与推理都只使用该项目的授权范围和扣子当前账号的权限。
-
-## 支持范围
-
-- 官方 Coze CLI device OAuth 登录与 refresh token 轮换。
-- 每次刷新实时读取账号可用的官方模型。
-- 流式与非流式 OpenAI Chat Completions。
-- 完整对话历史随每轮请求发送。
-- 扩展模型的思考内容映射为 `reasoning_content`。
-- 成功、失败和取消后自动清理临时项目会话。
-
-## 从源码安装
-
-需要 Node.js 22.13 或更新版本。
-
-```powershell
-git clone https://github.com/<你的用户名>/magpie-coze-home.git
+git clone https://github.com/jinghong993/magpie-coze-home.git
 Set-Location -LiteralPath magpie-coze-home
 npm.cmd ci --ignore-scripts
 npm.cmd test
 & "$env:LOCALAPPDATA\Programs\magpie\magpie.com" plugin add (Get-Location).Path
 ```
+
+## 说明
+
+本插件通过扣子公开网页接口和官方 `@coze/cli` 调用你自己的扣子账号，仅供个人使用。请遵守扣子服务条款，合理控制请求频率。模型接口、权限和计费规则由扣子决定，随时可能变化。
+
+## 许可
+
+MIT

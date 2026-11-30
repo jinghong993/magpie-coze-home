@@ -40,20 +40,71 @@ export class CozeError extends Error {
   }
 }
 
+const secrets = /Bearer\s+\S+|(?:pat|sat|oauth|czu)_[\w.-]+/gi;
+
+// Coze returns the account-level failures users actually hit as ordinary
+// request errors, some of them on an HTTP 200 body, so the wording has to be
+// inspected to tell a depleted account apart from a broken connection.
+const billingWording = /积分|额度|余额|资源点|权益|欠费|充值|quota|credit|balance|billing|insufficient/i;
+const loginWording = /登录|认证|未登录|未授权|无权限|无访问权限|forbidden|unauthor|not logged|login/i;
+// Codes Coze uses when the OAuth credential behind a request is no longer valid.
+const reauthCodes = new Set(["700012006", "190000007", "1142900206"]);
+
+export function redact(value) {
+  return String(value ?? "").replace(secrets, "[已隐藏]").trim();
+}
+
+// Build the error Magpie shows for a failed upstream call. The status decides
+// how Magpie reacts: 401 asks the user to sign in again, 429 is shown as a
+// quota or rate problem, and anything else stays a plain upstream failure.
+export function cozeFailure({ code, message, status = 0, fallback = "扣子接口请求失败。" }) {
+  const key = String(code ?? "");
+  const detail = redact(message) || fallback;
+  let error;
+  if (reauthCodes.has(key) || status === 401 || status === 403
+      || (loginWording.test(detail) && !billingWording.test(detail))) {
+    error = new CozeError(`扣子登录状态已失效，请在 Magpie 中重新登录扣子直连。（${detail}）`, 401);
+    // Magpie drops the stored credential on signIn so the next call reopens
+    // the official authorization page instead of retrying a dead token.
+    error.signIn = "expired";
+  } else if (billingWording.test(detail)) {
+    error = new CozeError(
+      `当前扣子账号的模型额度不足，请充值或改用有额度的账号。（${detail}）`, 429,
+    );
+  } else if (status === 429) {
+    error = new CozeError(`扣子请求过于频繁，请稍后重试。（${detail}）`, 429);
+  } else {
+    error = new CozeError(detail, status >= 400 && status <= 599 ? status : 502);
+  }
+  error.message = error.message.slice(0, 320);
+  return error;
+}
+
+export function errorBody(error) {
+  const status = Number(error?.status) || 502;
+  const type = status === 401 ? "authentication_error"
+    : status === 429 ? "rate_limit_error"
+    : status < 500 ? "invalid_request_error" : "upstream_error";
+  return { error: { message: error?.message ?? String(error), type, code: status } };
+}
+
 function cliFailure(exitCode, stderr) {
   // The JSON formatter writes a pretty-printed diagnostic to stderr. Other
   // stderr lines can contain user input, so never repeat the whole log.
   const start = stderr.lastIndexOf('\n{');
   let detail = {};
   try { detail = JSON.parse(stderr.slice(start < 0 ? 0 : start + 1).trim()); } catch {}
-  const code = String(detail.code ?? "");
-  const status = exitCode === 2 || /^E?2\d{3}$/.test(code) ? 401
-    : exitCode === 4 || /^E?1\d{3}$/.test(code) ? 400
-    : /^E?4\d{3}$/.test(code) ? 429 : 502;
-  const reason = typeof detail.desc === "string" ? detail.desc
-    .replace(/Bearer\s+\S+|(?:pat|sat|oauth)_[\w.-]+/gi, "[已隐藏]")
-    .slice(0, 350) : "";
-  return new CozeError(`扣子 CLI 请求失败（${code || exitCode}）${reason ? "，" + reason : ""}`, status);
+  const code = detail.code ?? "";
+  // The CLI exit code is the only status signal here, so read the message too.
+  const status = exitCode === 2 || /^E?2\d{3}$/.test(String(code)) ? 401
+    : exitCode === 4 || /^E?1\d{3}$/.test(String(code)) ? 400
+      : /^E?4\d{3}$/.test(String(code)) ? 429 : 0;
+  return cozeFailure({
+    code,
+    message: typeof detail.desc === "string" ? detail.desc.slice(0, 300)
+      : `扣子 CLI 请求失败（${code || exitCode}）。`,
+    status,
+  });
 }
 
 // Regular commands print indented JSON. The session renderer writes one

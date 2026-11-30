@@ -27,6 +27,39 @@ test("latest existing project is the default direct-inference scope", async () =
   finally { delete process.env.COZE_PROJECT_ID; }
 });
 
+// A brand new Coze account has no coding project, which is the range every
+// model listing and reply is authorized against. Creating one can consume the
+// account's resources, so the plugin only does it after an explicit opt-in.
+test("an account without a project asks to opt in before one is created", async () => {
+  delete process.env.COZE_PROJECT_ID;
+  delete process.env.COZE_AUTO_CREATE_PROJECT;
+  const calls = [];
+  const cli = (created) => async (_access, fn) => fn((args) => {
+    calls.push(args.join(" "));
+    if (!args.includes("create")) return { projects: [] };
+    return created ? { project: { id: "7000000000000000077" } } : {};
+  });
+  await assert.rejects(resolveProject("fresh-account", signal, { cli: cli(true) }), error => {
+    assert.equal(error.status, 409);
+    assert.match(error.message, /COZE_AUTO_CREATE_PROJECT/);
+    assert.ok(!calls.some(call => call.includes("create")));
+    return true;
+  });
+
+  process.env.COZE_AUTO_CREATE_PROJECT = "1";
+  try {
+    assert.equal(await resolveProject("opt-in-account", signal, { cli: cli(true) }),
+      "7000000000000000077");
+    assert.ok(calls.some(call => call.includes("create")));
+    await assert.rejects(resolveProject("refused-account", signal, { cli: cli(false) }), {
+      status: 502,
+      message: /新建编程项目/,
+    });
+  } finally {
+    delete process.env.COZE_AUTO_CREATE_PROJECT;
+  }
+});
+
 test("catalog refreshes all accessible project models and merges low-cost direct models", async () => {
   const calls = [];
   const models = await directModels("access", signal, {

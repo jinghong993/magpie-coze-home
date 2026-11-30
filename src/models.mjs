@@ -1,4 +1,4 @@
-import { CozeError, withCli } from "./cli.mjs";
+import { CozeError, cozeFailure, redact, withCli } from "./cli.mjs";
 import { readInferenceModels } from "./inference.mjs";
 
 export const MODEL = "coze-home";
@@ -8,15 +8,17 @@ const projectCache = new Map();
 const scopeCache = new Map();
 export const modelRoutes = new Map();
 
+// Creating a project can consume the account's own resources, so it never
+// happens on its own. Set COZE_AUTO_CREATE_PROJECT=1 to allow it once.
+const autoCreate = () => /^(1|true|yes)$/i.test(String(process.env.COZE_AUTO_CREATE_PROJECT || ""));
+
 function failure(payload, status, fallback) {
-  const code = String(payload?.code ?? payload?.error?.code ?? "");
-  const detail = String(payload?.msg ?? payload?.message ?? payload?.error?.message ?? fallback);
-  const auth = status === 401 || status === 403 || code === "700012006"
-    || /login|auth|登录|认证/i.test(detail);
-  return new CozeError(
-    detail.replace(/Bearer\s+\S+|(?:pat|sat|oauth|czu)_[\w.-]+/gi, "[已隐藏]").slice(0, 300),
-    auth ? 401 : status === 429 || /quota|credit|balance|积分|额度/i.test(detail) ? 429 : 502,
-  );
+  return cozeFailure({
+    code: payload?.code ?? payload?.error?.code,
+    message: redact(payload?.msg ?? payload?.message ?? payload?.error?.message),
+    status,
+    fallback,
+  });
 }
 
 async function readJson(response) {
@@ -105,6 +107,22 @@ export async function resolveProject(access, signal, { listProjects, cli = withC
   }
   const cached = projectCache.get(access);
   if (cached) return cached;
+  let id = await existingProject(access, signal, { listProjects, cli });
+  if (!id && autoCreate()) id = await createdProject(access, signal, { cli });
+  if (!id) {
+    throw new CozeError(
+      "扣子直连需要一个扣子编程项目作为模型授权范围。在扣子网页新建一个编程项目，"
+      + "或在 Magpie 启动前设置 COZE_AUTO_CREATE_PROJECT=1 让插件代建，"
+      + "也可以设置 COZE_PROJECT_ID 指定现有项目 ID。",
+      409,
+    );
+  }
+  projectCache.set(access, id);
+  if (projectCache.size > 16) projectCache.delete(projectCache.keys().next().value);
+  return id;
+}
+
+async function existingProject(access, signal, { listProjects, cli }) {
   const list = listProjects
     ? await listProjects(access, signal)
     : await cli(access, run => run([
@@ -119,15 +137,16 @@ export async function resolveProject(access, signal, { listProjects, cli = withC
   // The CLI billing project and low-code Bots can appear in this list, but
   // neither exposes the Coze Coding model route used by this provider.
   const project = valid.find(isCodingProject) ?? valid[0];
-  if (!project) {
-    throw new CozeError(
-      "扣子直连需要一个扣子编程项目作为授权范围。请先新建项目，或设置 COZE_PROJECT_ID。",
-      409,
-    );
-  }
-  const id = String(project.id ?? project.project_id);
-  projectCache.set(access, id);
-  if (projectCache.size > 16) projectCache.delete(projectCache.keys().next().value);
+  return project ? String(project.id ?? project.project_id) : "";
+}
+
+async function createdProject(access, signal, { cli }) {
+  const row = await cli(access, run => run([
+    "code", "project", "create", "--message", "Magpie 模型推理", "--type", "general",
+    "--chat-mode", "ask",
+  ], { signal }));
+  const id = String(row?.id ?? row?.project_id ?? row?.project?.id ?? "");
+  if (!/^\d+$/.test(id)) throw new CozeError("扣子没有返回新建编程项目的 ID。", 502);
   return id;
 }
 

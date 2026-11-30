@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { CozeError } from "./cli.mjs";
+import { CozeError, cozeFailure, errorBody } from "./cli.mjs";
 
 const CODE_ORIGIN = "https://code.coze.cn";
 const WEB_ORIGIN = "https://www.coze.cn";
@@ -24,13 +24,11 @@ function apiHeaders(access, accept = "application/json") {
 
 function responseData(payload) {
   if (payload?.code != null && Number(payload.code) !== 0) {
-    const code = String(payload.code);
-    const message = String(payload.msg || payload.message || "扣子接口请求失败。")
-      .replace(/Bearer\s+\S+|(?:pat|sat|oauth|czu)_[\w.-]+/gi, "[已隐藏]")
-      .slice(0, 300);
-    const status = code === "700012006" || /login|auth|登录|认证/i.test(message) ? 401
-      : /quota|credit|balance|积分|额度/i.test(message) ? 429 : 502;
-    throw new CozeError(message, status);
+    throw cozeFailure({
+      code: payload.code,
+      message: payload.msg || payload.message,
+      fallback: "扣子接口请求失败。",
+    });
   }
   return payload?.Data ?? payload?.data ?? payload;
 }
@@ -47,14 +45,12 @@ async function requestJson(fetcher, url, init, what) {
   const response = await fetcher(url, { redirect: "error", ...init });
   const payload = await readJson(response);
   if (!response.ok) {
-    const detail = payload?.msg ?? payload?.message ?? payload?.error?.message;
-    throw new CozeError(
-      typeof detail === "string" && detail
-        ? detail.replace(/Bearer\s+\S+|(?:pat|sat|oauth|czu)_[\w.-]+/gi, "[已隐藏]").slice(0, 300)
-        : `${what}失败（HTTP ${response.status}）。`,
-      response.status === 401 || response.status === 403 ? 401
-        : response.status === 429 ? 429 : 502,
-    );
+    throw cozeFailure({
+      code: payload?.code ?? payload?.error?.code,
+      message: payload?.msg ?? payload?.message ?? payload?.error?.message,
+      status: response.status,
+      fallback: `${what}失败（HTTP ${response.status}）。`,
+    });
   }
   if (!payload || typeof payload !== "object") throw new CozeError(`${what}返回了无效数据。`, 502);
   return responseData(payload);
@@ -238,15 +234,16 @@ function safeError(error, status = 502) {
 function eventError(event) {
   const detail = event?.content?.error;
   if (!detail) return null;
-  const code = String(detail.code ?? "");
-  const message = String(detail.error_msg || detail.message || "扣子扩展模型请求失败。")
-    .replace(/Bearer\s+\S+|(?:pat|sat|oauth|czu)_[\w.-]+/gi, "[已隐藏]")
-    .slice(0, 300);
-  const status = code === "700012006" || /login|auth|登录|认证/i.test(message) ? 401
-    : /quota|credit|balance|积分|额度/i.test(message) ? 429 : 502;
-  return new CozeError(message, status);
+  return cozeFailure({
+    code: detail.code,
+    message: detail.error_msg || detail.message,
+    fallback: "扣子扩展模型请求失败。",
+  });
 }
 
+// Turn a Coze SSE body into parsed events. Account level failures such as a
+// depleted balance arrive as an error event instead of an HTTP error status,
+// so the caller has to see them before any reply text is handed to Magpie.
 async function* projectEvents(body) {
   if (!body) throw new CozeError("扣子扩展模型没有返回可读取的流。", 502);
   const reader = body.getReader();
@@ -282,7 +279,11 @@ async function* projectEvents(body) {
       }
     }
   } finally {
-    reader.releaseLock();
+    try {
+      await reader.cancel();
+    } catch {
+      // A cancelled or already closed stream needs no further release.
+    }
   }
 }
 
@@ -307,17 +308,31 @@ function chunk({ id, created, model, delta, finishReason = null, usage }) {
   }) + "\n\n";
 }
 
-function openStream(upstream, { model, cleanup, signal }) {
+// The events Magpie needs, in order, with the error handling shared by both
+// the streaming and the non-streaming path.
+function replyDelta(event) {
+  if (event.type === "thinking" && event.content?.thinking) {
+    return { reasoning_content: String(event.content.thinking) };
+  }
+  if (event.type === "answer" && event.content?.answer) {
+    return { content: String(event.content.answer) };
+  }
+  return null;
+}
+
+function openStream(events, { model, cleanup, signal }) {
   const id = "chatcmpl-" + randomUUID().replaceAll("-", "");
   const created = Math.floor(Date.now() / 1000);
   const encoder = new TextEncoder();
-  const decoder = new TextDecoder();
-  const reader = upstream.body.getReader();
   let cleanupPromise;
 
   const finish = () => {
     cleanupPromise ??= (async () => {
-      try { await reader.cancel(); } catch {}
+      try {
+        await events.return();
+      } catch {
+        // Closing a stream that already ended has nothing left to release.
+      }
       await cleanup();
     })();
     return cleanupPromise;
@@ -326,49 +341,25 @@ function openStream(upstream, { model, cleanup, signal }) {
   signal?.addEventListener("abort", () => { void finish(); }, { once: true });
   const body = new ReadableStream({
     async start(controller) {
-      let buffer = "";
       let emittedFinish = false;
       try {
         controller.enqueue(encoder.encode(chunk({
           id, created, model, delta: { role: "assistant", content: "" },
         })));
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split(/\r?\n/);
-          buffer = lines.pop() ?? "";
-          for (const line of lines) {
-            if (!line.startsWith("data:")) continue;
-            const raw = line.slice(5).trim();
-            if (!raw) continue;
-            let event;
-            try { event = JSON.parse(raw); } catch {
-              throw new CozeError("扣子扩展模型返回了无效的流式事件。", 502);
-            }
-            const error = eventError(event);
-            if (error) throw error;
-            if (event.type === "thinking" && event.content?.thinking) {
-              controller.enqueue(encoder.encode(chunk({
-                id, created, model,
-                delta: { reasoning_content: String(event.content.thinking) },
-              })));
-            }
-            if (event.type === "answer" && event.content?.answer) {
-              controller.enqueue(encoder.encode(chunk({
-                id, created, model,
-                delta: { content: String(event.content.answer) },
-              })));
-            }
-            if (event.type === "message_end") {
-              emittedFinish = true;
-              controller.enqueue(encoder.encode(chunk({
-                id, created, model, delta: {}, finishReason: "stop", usage: usageOf(event),
-              })));
-            }
+        for await (const event of events) {
+          const error = eventError(event);
+          if (error) throw error;
+          const delta = replyDelta(event);
+          if (delta) {
+            controller.enqueue(encoder.encode(chunk({ id, created, model, delta })));
+          }
+          if (event.type === "message_end") {
+            emittedFinish = true;
+            controller.enqueue(encoder.encode(chunk({
+              id, created, model, delta: {}, finishReason: "stop", usage: usageOf(event),
+            })));
           }
         }
-        buffer += decoder.decode();
         if (!emittedFinish) {
           throw new CozeError("扣子扩展模型在回复完成前断开了连接。", 502);
         }
@@ -382,9 +373,7 @@ function openStream(upstream, { model, cleanup, signal }) {
         const error = safeError(cause);
         await finish();
         try {
-          controller.enqueue(encoder.encode("data: " + JSON.stringify({
-            error: { message: error.message, type: "upstream_error", code: error.status },
-          }) + "\n\n"));
+          controller.enqueue(encoder.encode("data: " + JSON.stringify(errorBody(error)) + "\n\n"));
           controller.enqueue(encoder.encode("data: [DONE]\n\n"));
           controller.close();
         } catch {
@@ -403,20 +392,17 @@ function openStream(upstream, { model, cleanup, signal }) {
   });
 }
 
-async function collectReply(upstream, model) {
+async function collectReply(events, model) {
   let content = "";
   let reasoning = "";
   let usage;
   let ended = false;
-  for await (const event of projectEvents(upstream.body)) {
+  for await (const event of events) {
     const error = eventError(event);
     if (error) throw error;
-    if (event.type === "thinking" && event.content?.thinking) {
-      reasoning += String(event.content.thinking);
-    }
-    if (event.type === "answer" && event.content?.answer) {
-      content += String(event.content.answer);
-    }
+    const delta = replyDelta(event);
+    if (delta?.reasoning_content) reasoning += delta.reasoning_content;
+    if (delta?.content) content += delta.content;
     if (event.type === "message_end") {
       ended = true;
       usage = usageOf(event) ?? usage;
@@ -434,6 +420,29 @@ async function collectReply(upstream, model) {
     choices: [{ index: 0, message, finish_reason: "stop" }],
     ...(usage ? { usage } : {}),
   };
+}
+
+// Coze answers an unusable account with an error event inside an HTTP 200
+// stream, so the reply has to be inspected before Magpie is told the request
+// succeeded. Otherwise a depleted balance looks like a normal empty answer.
+async function acceptedEvents(events) {
+  for (;;) {
+    const { value: event, done } = await events.next();
+    if (done) {
+      throw new CozeError("扣子扩展模型在回复完成前断开了连接。", 502);
+    }
+    const error = eventError(event);
+    if (error) throw error;
+    // message_start only opens the turn, so a failure can still follow it.
+    // Wait for the first event that proves an answer is on its way.
+    if (["thinking", "answer", "message_end"].includes(event?.type)) return event;
+  }
+}
+
+// Hand the event read by acceptedEvents back before continuing the live stream.
+async function* replayEvents(first, events) {
+  yield first;
+  yield* events;
 }
 
 export async function projectReply({
@@ -474,12 +483,15 @@ export async function projectReply({
     });
     if (!(upstream instanceof Response)) return upstream;
 
-    if (stream) {
-      return openStream(upstream, { model, cleanup, signal });
-    }
+    const events = projectEvents(upstream.body);
+    // Stop once Coze commits to an answer. A rejected request throws here,
+    // before a response exists, so Magpie reports the real status instead of a
+    // successful reply with no text.
+    const first = await acceptedEvents(events);
+    const replay = replayEvents(first, events);
+    if (stream) return openStream(replay, { model, cleanup, signal });
     try {
-      const reply = await collectReply(upstream, model);
-      return Response.json(reply);
+      return Response.json(await collectReply(replay, model));
     } finally {
       await cleanup();
     }

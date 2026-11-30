@@ -124,3 +124,76 @@ test("a failed project reply still deletes its temporary conversation", async ()
   }), { status: 502 });
   assert.ok(fake.calls.some(call => call.url.endsWith("/conversation-1/delete")));
 });
+
+// A depleted balance reaches Coze as an error event on an HTTP 200 stream, and
+// clients that only read answer deltas would show it as an empty reply.
+const billingEvents = [
+  { type: "message_start", content: { message_start: {} } },
+  { type: "error", content: { error: {
+    code: "120000026", error_msg: "用户权益不足,请充值",
+  } } },
+];
+
+for (const stream of [false, true]) {
+  test(`a project quota failure reports ${stream ? "before the stream starts" : "as an HTTP error"}`, async () => {
+    const fake = fakeCoze({ streamed: billingEvents });
+    await assert.rejects(projectReply({
+      access: `quota-access-${stream}`,
+      projectId: "7000000000000000002",
+      model: "glm-5.3-flash",
+      messages,
+      stream,
+      signal: new AbortController().signal,
+      fetcher: fake.fetcher,
+    }), error => {
+      assert.equal(error.status, 429);
+      assert.match(error.message, /模型额度不足/);
+      assert.match(error.message, /用户权益不足/);
+      return true;
+    });
+    assert.ok(fake.calls.some(call => call.url.endsWith("/conversation-1/delete")));
+  });
+}
+
+// Coze rejects an expired credential with code 700012006 on an HTTP 200 body.
+test("a project login failure asks the user to sign in again", async () => {
+  const fake = fakeCoze();
+  const rejectExpired = async (url, init) => url.endsWith("/conversation/create")
+    ? Response.json({ code: 700012006, msg: "login required" })
+    : fake.fetcher(url, init);
+  await assert.rejects(projectReply({
+    access: "expired-access",
+    projectId: "7000000000000000002",
+    model: "glm-5.3-flash",
+    messages,
+    stream: true,
+    signal: new AbortController().signal,
+    fetcher: rejectExpired,
+  }), error => {
+    assert.equal(error.status, 401);
+    assert.equal(error.signIn, "expired");
+    return true;
+  });
+});
+
+test("an accepted project stream keeps its partial answer and error reason", async () => {
+  const fake = fakeCoze({
+    streamed: [...answerEvents.slice(0, 4),
+      { type: "error", content: { error: { code: "120000026", error_msg: "额度用完" } } }],
+  });
+  const response = await projectReply({
+    access: "partial-access",
+    projectId: "7000000000000000002",
+    model: "glm-5.3-flash",
+    messages,
+    stream: true,
+    signal: new AbortController().signal,
+    fetcher: fake.fetcher,
+  });
+  assert.equal(response.status, 200);
+  const body = await response.text();
+  assert.match(body, /"content":"已"/);
+  assert.match(body, /"code":429/);
+  assert.match(body, /额度用完/);
+  assert.ok(fake.calls.some(call => call.url.endsWith("/conversation-1/delete")));
+});

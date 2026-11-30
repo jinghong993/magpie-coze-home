@@ -1,4 +1,4 @@
-import { CozeError } from "./cli.mjs";
+import { CozeError, cozeFailure, redact } from "./cli.mjs";
 
 const origin = "https://integration.coze.cn";
 const cataloguePath = "/api/v1/integration/llm/models/list";
@@ -7,16 +7,15 @@ const chatPath = "/api/v3/chat/completions";
 function failure(data, status) {
   const code = data?.error?.code ?? data?.code;
   const detail = data?.error?.message ?? data?.msg ?? data?.message;
-  if (status === 401 || status === 403 || String(code) === "190000007") {
-    return new CozeError("扣子未授予当前账号或项目模型直连权限，请重新登录后重试。", 401);
-  }
   if (String(code) === "ErrNotFound" || /model not found/i.test(String(detail))) {
     return new CozeError("当前扣子项目不能使用所选模型，请刷新模型列表。", 400);
   }
-  const message = typeof detail === "string"
-    ? detail.replace(/Bearer\s+\S+|(?:pat|sat|oauth)_[\w.-]+/gi, "[已隐藏]").slice(0, 240)
-    : "扣子模型服务请求失败。";
-  return new CozeError(message, status === 429 ? 429 : status >= 400 ? status : 502);
+  return cozeFailure({
+    code,
+    message: typeof detail === "string" ? redact(detail).slice(0, 240) : "",
+    status,
+    fallback: "扣子模型服务请求失败。",
+  });
 }
 
 function projectHeaders(projectId) {
@@ -54,37 +53,46 @@ function directBody(body, stream) {
   return out;
 }
 
-async function responseFailure(response) {
-  const type = response.headers.get("content-type") || "";
-  if (!type.includes("text/event-stream")) throw failure(await readJson(response), response.status);
-  const text = await response.text();
-  for (const event of text.split(/\r?\n\r?\n/)) {
-    const data = event.split(/\r?\n/).find(line => line.startsWith("data:"))?.slice(5).trim();
-    if (!data || data === "[DONE]") continue;
-    try {
-      const parsed = JSON.parse(data);
-      if (parsed?.error) throw failure(parsed, response.status);
-    } catch (error) {
-      if (error instanceof CozeError) throw error;
-    }
-  }
-  throw new CozeError("扣子直连模型没有返回可读取的回复。", 502);
-}
-
 function parseEvent(block) {
   const data = block.split(/\r?\n/).find(line => line.startsWith("data:"))?.slice(5).trim();
   if (!data || data === "[DONE]") return null;
   try { return JSON.parse(data); } catch { throw new CozeError("扣子直连模型返回了无效的流式事件。", 502); }
 }
 
-function withDone(response) {
+// Coze reports an unusable account or model inside an HTTP 200 stream, so the
+// first event is buffered and checked before Magpie is told the request
+// succeeded. Otherwise the failure reaches the client as an empty reply.
+async function withDone(response) {
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
-  let tail = "";
+  let head = "";
+  let ended = false;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) {
+      head += decoder.decode();
+      ended = true;
+      break;
+    }
+    head += decoder.decode(value, { stream: true });
+    if (head.includes("\n\n")) break;
+  }
+  const events = head.split(/\r?\n\r?\n/).map(parseEvent).filter(Boolean);
+  const rejected = events.find(event => event.error);
+  if (rejected) {
+    await reader.cancel().catch(() => {});
+    throw failure(rejected, response.status);
+  }
+  if (!events.length && ended) {
+    throw new CozeError("扣子直连模型没有返回可读取的回复。", 502);
+  }
+  const buffered = encoder.encode(head);
+  let tail = head.slice(-256);
   const body = new ReadableStream({
     async start(controller) {
       try {
+        controller.enqueue(buffered);
         for (;;) {
           const { done, value } = await reader.read();
           if (done) break;

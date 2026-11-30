@@ -1,5 +1,5 @@
 import { authorize, refresh } from "./auth.mjs";
-import { CozeError } from "./cli.mjs";
+import { CozeError, errorBody } from "./cli.mjs";
 import { directReply, messagesOf } from "./home.mjs";
 import { DEFAULT_MODEL, directModels, MODEL } from "./models.mjs";
 
@@ -10,13 +10,6 @@ function failure(error) {
   if (error?.name === "AbortError") return new CozeError("请求已取消。", 499);
   if (error?.name === "TimeoutError") return new CozeError("等待扣子模型回复超时。", 504);
   return new CozeError("无法完成扣子直连请求，请检查网络和登录状态。");
-}
-
-function errorBody(error) {
-  const type = error.status === 401 ? "authentication_error"
-    : error.status === 429 ? "rate_limit_error"
-    : error.status < 500 ? "invalid_request_error" : "upstream_error";
-  return { error: { message: error.message, type, code: error.status } };
 }
 
 export function createProvider({ reply = directReply, catalog = directModels } = {}) {
