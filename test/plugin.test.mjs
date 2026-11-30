@@ -71,6 +71,26 @@ test("Magpie model discovery and chat transport use the same live IDs", async ()
   assert.deepEqual(calls[0].messages, [{ role: "user", content: "hello" }]);
 });
 
+test("default model metadata does not leak into other models", async () => {
+  const hooks = createProvider({
+    catalog: async () => new Map([
+      ["l2", { id: "l2", name: "Live 2", modalities: { input: ["text"], output: ["text"] } }],
+    ]),
+    reply: async () => Response.json({}),
+  });
+  const provider = { models: {
+    "doubao-seed-2-1-turbo-260628": {
+      name: "Default", description: "default only", quota_percent: 77,
+      api: { id: "doubao-seed-2-1-turbo-260628" },
+    },
+  } };
+  const live = await hooks.provider.models(provider, { auth, signal: signal() });
+  assert.equal(live.l2.name, "Live 2");
+  assert.equal(live.l2.description, undefined);
+  assert.equal(live.l2.quota_percent, undefined);
+  assert.equal(live.l2.id, "l2");
+});
+
 test("client tools, empty histories and hidden upstream errors are rejected", async () => {
   assert.throws(() => messagesOf({ model: "m", messages: [] }), { status: 400 });
   assert.throws(() => messagesOf({ model: "m", messages: [{ role: "user", content: "hello" }],

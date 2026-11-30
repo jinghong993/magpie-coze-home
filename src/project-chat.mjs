@@ -185,12 +185,17 @@ async function sendMessage({
   );
   if (!response.ok) {
     const payload = await readJson(response);
-    return responseData(payload ?? {});
+    throw cozeFailure({
+      code: payload?.code ?? payload?.error?.code,
+      message: payload?.msg ?? payload?.message ?? payload?.error?.message,
+      status: response.status,
+      fallback: `发送扣子临时推理消息失败（HTTP ${response.status}）。`,
+    });
   }
   const type = response.headers.get("content-type") || "";
   if (!type.includes("text/event-stream")) {
     const payload = await readJson(response);
-    if (payload) return responseData(payload);
+    if (payload) responseData(payload);
     throw new CozeError("扣子扩展模型通道没有返回流式回复。", 502);
   }
   return response;
@@ -338,10 +343,12 @@ function openStream(events, { model, cleanup, signal }) {
     return cleanupPromise;
   };
 
-  signal?.addEventListener("abort", () => { void finish(); }, { once: true });
+  const onAbort = () => { void finish(); };
+  signal?.addEventListener("abort", onAbort, { once: true });
   const body = new ReadableStream({
     async start(controller) {
       let emittedFinish = false;
+      let hasContent = false;
       try {
         controller.enqueue(encoder.encode(chunk({
           id, created, model, delta: { role: "assistant", content: "" },
@@ -351,6 +358,7 @@ function openStream(events, { model, cleanup, signal }) {
           if (error) throw error;
           const delta = replyDelta(event);
           if (delta) {
+            hasContent = true;
             controller.enqueue(encoder.encode(chunk({ id, created, model, delta })));
           }
           if (event.type === "message_end") {
@@ -360,8 +368,14 @@ function openStream(events, { model, cleanup, signal }) {
             })));
           }
         }
+        if (signal?.aborted) {
+          throw new CozeError("扣子扩展模型请求已取消。", 499);
+        }
         if (!emittedFinish) {
           throw new CozeError("扣子扩展模型在回复完成前断开了连接。", 502);
+        }
+        if (!hasContent) {
+          throw new CozeError("扣子扩展模型未返回文本。", 502);
         }
         // Delete the temporary project conversation before telling Magpie the
         // stream is complete. Magpie can otherwise finish the client request
@@ -380,6 +394,7 @@ function openStream(events, { model, cleanup, signal }) {
           // The client may already have canceled the response.
         }
       } finally {
+        signal?.removeEventListener("abort", onAbort);
         await finish();
       }
     },
@@ -426,6 +441,7 @@ async function collectReply(events, model) {
 // stream, so the reply has to be inspected before Magpie is told the request
 // succeeded. Otherwise a depleted balance looks like a normal empty answer.
 async function acceptedEvents(events) {
+  let hasContent = false;
   for (;;) {
     const { value: event, done } = await events.next();
     if (done) {
@@ -433,6 +449,10 @@ async function acceptedEvents(events) {
     }
     const error = eventError(event);
     if (error) throw error;
+    if (replyDelta(event)) hasContent = true;
+    if (event?.type === "message_end" && !hasContent) {
+      throw new CozeError("扣子扩展模型未返回文本。", 502);
+    }
     // message_start only opens the turn, so a failure can still follow it.
     // Wait for the first event that proves an answer is on its way.
     if (["thinking", "answer", "message_end"].includes(event?.type)) return event;
@@ -481,8 +501,6 @@ export async function projectReply({
       signal,
       fetcher,
     });
-    if (!(upstream instanceof Response)) return upstream;
-
     const events = projectEvents(upstream.body);
     // Stop once Coze commits to an answer. A rejected request throws here,
     // before a response exists, so Magpie reports the real status instead of a

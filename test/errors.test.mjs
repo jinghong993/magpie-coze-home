@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { CozeError, cozeFailure, errorBody, redact } from "../src/cli.mjs";
+import { Readable } from "node:stream";
+import { CozeError, cozeFailure, errorBody, readRecords, redact } from "../src/cli.mjs";
 
 test("a depleted Coze account becomes a quota error the user can act on", () => {
   const error = cozeFailure({ code: "120000026", message: "[build_agent] 用户权益不足,请充值" });
@@ -34,4 +35,24 @@ test("an unexplained failure stays an upstream error", () => {
   assert.equal(error.status, 502);
   assert.match(error.message, /socket hang up/);
   assert.ok(error instanceof CozeError);
+});
+
+test("a permission failure stays 403 and keeps the stored login", () => {
+  const error = cozeFailure({ code: "E4030", message: "无权限访问该项目", status: 403 });
+  assert.equal(error.status, 403);
+  assert.equal(error.signIn, undefined);
+  assert.match(error.message, /无权限/);
+  const mixed = cozeFailure({ code: "E4030", message: "forbidden: login required", status: 403 });
+  assert.equal(mixed.status, 403);
+  assert.equal(mixed.signIn, undefined);
+});
+
+test("compact JSON records are not reported as interrupted", async () => {
+  for (const [text, expected] of [["[]\n", []], ["{}\n", {}]]) {
+    assert.deepEqual(await readRecords(Readable.from([text])), expected);
+  }
+  assert.deepEqual(
+    await readRecords(Readable.from(['[\n  {"id": 1}\n]\n'])),
+    [{ id: 1 }],
+  );
 });

@@ -84,11 +84,13 @@ export async function authorize(_inputs, { signal } = {}, {
     url: url.href, method: "auto",
     instructions: "请在扣子官网确认 Coze CLI 授权。确认后会自动登录 Magpie，可以关闭授权页。",
     async callback(_code, context = {}) {
-      const abort = context.signal ?? signal;
+      const abort = signal && context.signal && signal !== context.signal
+        ? AbortSignal.any([signal, context.signal])
+        : context.signal ?? signal;
       for (;;) {
         abort?.throwIfAborted();
-        await pause(Math.max(0, Math.min(interval, until - Date.now())), abort);
         if (Date.now() >= until) throw oauthFailure({ error: "expired_token" });
+        await pause(Math.max(0, Math.min(interval, until - Date.now())), abort);
         const result = await request("/token", {
           grant_type: "urn:ietf:params:oauth:grant-type:device_code",
           client_id: clientId, device_code: code.device_code,

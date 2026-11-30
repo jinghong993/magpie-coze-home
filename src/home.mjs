@@ -1,6 +1,6 @@
 import { CozeError } from "./cli.mjs";
 import { inference } from "./inference.mjs";
-import { resolveProject, routeOfModel } from "./models.mjs";
+import { directModels, modelRoutes, resolveProject, routeOfModel } from "./models.mjs";
 import { projectReply } from "./project-chat.mjs";
 
 function textContent(content) {
@@ -46,6 +46,14 @@ export async function directReply({
   route = routeOfModel,
 }) {
   const projectId = await project(access, signal);
+  if (route === routeOfModel && invoke === inference
+      && extended === projectReply && modelRoutes.size === 0) {
+    try {
+      await directModels(access, signal, { projectId });
+    } catch (error) {
+      if (error?.status === 401) throw error;
+    }
+  }
   if (route(body.model) === "project") {
     return extended({
       access,

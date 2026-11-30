@@ -197,3 +197,73 @@ test("an accepted project stream keeps its partial answer and error reason", asy
   assert.match(body, /额度用完/);
   assert.ok(fake.calls.some(call => call.url.endsWith("/conversation-1/delete")));
 });
+
+test("a failed send request still deletes the temporary conversation", async () => {
+  const fake = fakeCoze();
+  const failed = async (url, init) => url.endsWith("/chat/message/send")
+    ? new Response(null, { status: 500 })
+    : fake.fetcher(url, init);
+  await assert.rejects(projectReply({
+    access: "send-failure", projectId: "7000000000000000002",
+    model: "glm-5.3-flash", messages, stream: true,
+    signal: new AbortController().signal, fetcher: failed,
+  }), { status: 500 });
+  assert.ok(fake.calls.some(call => call.url.endsWith("/conversation-1/delete")));
+});
+
+test("a non-SSE JSON send response is rejected and cleaned up", async () => {
+  const fake = fakeCoze();
+  const wrongType = async (url, init) => url.endsWith("/chat/message/send")
+    ? Response.json({ code: 0, data: { message: "not a stream" } })
+    : fake.fetcher(url, init);
+  await assert.rejects(projectReply({
+    access: "wrong-type", projectId: "7000000000000000002",
+    model: "glm-5.3-flash", messages, stream: false,
+    signal: new AbortController().signal, fetcher: wrongType,
+  }), { status: 502, message: /没有返回流式回复/ });
+  assert.ok(fake.calls.some(call => call.url.endsWith("/conversation-1/delete")));
+});
+
+test("a stream with no answer text reports an empty reply and cleans up", async () => {
+  const fake = fakeCoze({
+    streamed: [
+      { type: "message_start", content: { message_start: {} } },
+      { type: "message_end", content: { message_end: { code: "0" } } },
+    ],
+  });
+  await assert.rejects(projectReply({
+    access: "empty-stream", projectId: "7000000000000000002",
+    model: "glm-5.3-flash", messages, stream: true,
+    signal: new AbortController().signal, fetcher: fake.fetcher,
+  }), { status: 502, message: /未返回文本/ });
+  assert.ok(fake.calls.some(call => call.url.endsWith("/conversation-1/delete")));
+});
+
+test("aborting a stream reports cancellation and cleans up", async () => {
+  const fake = fakeCoze();
+  const controller = new AbortController();
+  const encoder = new TextEncoder();
+  let sendStream;
+  const stalled = async (url, init) => {
+    if (!url.endsWith("/chat/message/send")) return fake.fetcher(url, init);
+    return new Response(new ReadableStream({
+      start(streamController) {
+        sendStream = streamController;
+        streamController.enqueue(encoder.encode('data: {"type":"message_start","content":{"message_start":{}}}\n\n'));
+        streamController.enqueue(encoder.encode('data: {"type":"thinking","content":{"thinking":"先"}}\n\n'));
+      },
+    }), { headers: { "content-type": "text/event-stream" } });
+  };
+  const response = await projectReply({
+    access: "abort-stream", projectId: "7000000000000000002",
+    model: "glm-5.3-flash", messages, stream: true,
+    signal: controller.signal, fetcher: stalled,
+  });
+  const bodyPromise = response.text();
+  controller.abort();
+  const body = await bodyPromise;
+  assert.match(body, /"code":499/);
+  assert.match(body, /已取消/);
+  assert.ok(fake.calls.some(call => call.url.endsWith("/conversation-1/delete")));
+  sendStream?.close();
+});

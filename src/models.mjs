@@ -62,7 +62,9 @@ function modelChoice(row, route) {
       attachment,
       toolcall: false,
       input: Object.fromEntries(
-        ["text", "image", "audio", "video", "pdf"].map(type => [type, inputs.includes(type)]),
+        ["text", "image", "audio", "video", "pdf"].map(type => [
+          type, inputs.includes(type) || (type === "pdf" && inputs.includes("file")),
+        ]),
       ),
       output: { text: true, image: false, audio: false, video: false, pdf: false },
       interleaved: false,
@@ -75,7 +77,7 @@ function modelChoice(row, route) {
 }
 
 function normalizeName(value) {
-  return String(value || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+  return String(value || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
 }
 
 function rememberRoutes(rows) {
@@ -106,7 +108,7 @@ export async function resolveProject(access, signal, { listProjects, cli = withC
     return configured;
   }
   const cached = projectCache.get(access);
-  if (cached) return cached;
+  if (cached?.expires > Date.now()) return cached.value;
   let id = await existingProject(access, signal, { listProjects, cli });
   if (!id && autoCreate()) id = await createdProject(access, signal, { cli });
   if (!id) {
@@ -117,7 +119,7 @@ export async function resolveProject(access, signal, { listProjects, cli = withC
       409,
     );
   }
-  projectCache.set(access, id);
+  projectCache.set(access, { value: id, expires: Date.now() + 5 * 60_000 });
   if (projectCache.size > 16) projectCache.delete(projectCache.keys().next().value);
   return id;
 }
@@ -156,6 +158,7 @@ export async function resolveProjectScope(
   signal,
   { fetcher = fetch } = {},
 ) {
+  if (!/^\d+$/.test(String(projectId))) throw new CozeError("扣子项目 ID 无效。", 400);
   const cached = scopeCache.get(access);
   if (cached?.projectId === projectId && cached.expires > Date.now()) return cached.value;
   const response = await fetcher(
@@ -265,6 +268,7 @@ export async function directModels(access, signal, options = {}) {
   } catch (error) {
     if (error?.status === 401) throw error;
   }
+  modelRoutes.clear();
   rememberRoutes(routeRows);
   return choices;
 }

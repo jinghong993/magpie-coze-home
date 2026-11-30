@@ -27,7 +27,7 @@ export function createProvider({ reply = directReply, catalog = directModels } =
             modalities: { input: ["text", "image", "file"], output: ["text"] },
             capabilities: {
               temperature: true, reasoning: true, attachment: true, toolcall: false,
-              input: { text: true, image: true, audio: false, video: false, pdf: false },
+              input: { text: true, image: true, audio: false, video: false, pdf: true },
               output: { text: true, image: false, audio: false, video: false, pdf: false },
               interleaved: false,
             },
@@ -50,7 +50,10 @@ export function createProvider({ reply = directReply, catalog = directModels } =
           console.error("[coze-home] catalog refresh failed:", error?.message ?? error);
           throw error;
         }
-        const template = provider.models?.[DEFAULT_MODEL] ?? {};
+        const defaultModel = provider.models?.[DEFAULT_MODEL] ?? {};
+        const template = Object.fromEntries(Object.entries(defaultModel).filter(([key]) =>
+          !["id", "name", "description", "quota_percent"].includes(key)
+        ));
         return Object.fromEntries([...live.values()].map(choice => {
           const prior = provider.models?.[choice.id] ?? template;
           return [choice.id, {

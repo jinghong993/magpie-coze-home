@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { inference, readInferenceModels } from "../src/inference.mjs";
-import { directModels, resolveProject, routeOfModel } from "../src/models.mjs";
+import {
+  directModels, resolveProject, resolveProjectScope, routeOfModel,
+} from "../src/models.mjs";
 
 const signal = new AbortController().signal;
 const row = (id, name, extra = {}) => ({
@@ -77,6 +79,8 @@ test("catalog refreshes all accessible project models and merges low-cost direct
             capability: ["图片理解", "推理能力"],
           }),
           projectRow("seed-2.1-turbo-paid", "Doubao-Seed-2.1-turbo"),
+          projectRow("cn-a", "视觉一号"),
+          projectRow("cn-b", "视觉二号"),
           projectRow("locked-model", "Locked", { has_model_access: false }),
           projectRow("offline-model", "Offline", { is_pending_offline: true }),
         ] });
@@ -84,6 +88,7 @@ test("catalog refreshes all accessible project models and merges low-cost direct
       return Response.json({ code: 0, data: { model_info_list: [
         row("doubao-seed-2-1-turbo-260628", "Doubao-Seed-2.1-turbo"),
         row("doubao-seed-2-0-pro-260215", "Doubao-Seed-2.0-pro"),
+        row("cn-dup", "视觉一号"),
         row("offline-model", "Offline", { is_offline: true }),
       ] } });
     },
@@ -91,6 +96,8 @@ test("catalog refreshes all accessible project models and merges low-cost direct
   assert.deepEqual([...models.keys()], [
     "glm-5.3-flash",
     "seed-2.1-turbo-paid",
+    "cn-a",
+    "cn-b",
     "doubao-seed-2-0-pro-260215",
   ]);
   assert.equal(models.get("glm-5.3-flash").reasoning, true);
@@ -98,6 +105,7 @@ test("catalog refreshes all accessible project models and merges low-cost direct
   assert.equal(models.get("glm-5.3-flash").capabilities.toolcall, false);
   assert.deepEqual(models.get("glm-5.3-flash").modalities.input, ["text"]);
   assert.equal(models.get("doubao-seed-2-0-pro-260215").temperature, true);
+  assert.equal(models.get("doubao-seed-2-0-pro-260215").capabilities.input.pdf, true);
   assert.deepEqual(models.get("doubao-seed-2-0-pro-260215").modalities.input, ["text", "image", "file"]);
   assert.equal(routeOfModel("glm-5.3-flash"), "project");
   assert.equal(routeOfModel("doubao-seed-2-0-pro-260215"), "integration");
@@ -105,6 +113,33 @@ test("catalog refreshes all accessible project models and merges low-cost direct
   assert.match(calls[1].body, /"space_id":"7000000000000000009"/);
   assert.equal(calls[2].headers["X-Coze-Project-Id"], "123");
   assert.equal(calls[2].body, "{}");
+});
+
+test("project scope rejects a non-numeric project id", async () => {
+  await assert.rejects(resolveProjectScope("a", "not-a-project", signal), {
+    status: 400,
+    message: /项目 ID 无效/,
+  });
+});
+
+test("a refresh replaces stale model routes", async () => {
+  const makeFetcher = (integrationRows) => async (url) => {
+    if (url.endsWith("/get_vibe_project")) {
+      return Response.json({ code: 0, data: { project_info: {
+        project_type: 9, space_id: "7000000000000000009", project_id: 123,
+      } } });
+    }
+    if (url.endsWith("/v1/api/project/model_list")) {
+      return Response.json({ code: 0, model_list: [projectRow("project-model", "Project")] });
+    }
+    return Response.json({ code: 0, data: { model_info_list: integrationRows } });
+  };
+  await directModels("route-a", signal, {
+    projectId: "123", fetcher: makeFetcher([row("old-integration", "Old")]),
+  });
+  assert.equal(routeOfModel("old-integration"), "integration");
+  await directModels("route-b", signal, { projectId: "123", fetcher: makeFetcher([]) });
+  assert.equal(routeOfModel("old-integration"), "project");
 });
 
 test("enumeration and chat both carry the project authorization headers", async () => {
@@ -159,4 +194,49 @@ test("an SSE error is surfaced instead of becoming an empty successful reply", a
     fetcher: async () => new Response("data: {\"error\":{\"code\":\"ErrNotFound\",\"message\":\"model not found\"}}\n\n",
       { headers: { "content-type": "text/event-stream" } }),
   }), { status: 400 });
+});
+
+test("streaming preserves UTF-8 split across chunks and CRLF boundaries", async () => {
+  const payload = Buffer.from(
+    'data: {"choices":[{"delta":{"content":"你好"}}]}\r\n\r\n'
+    + 'data: [DONE]\r\n\r\n',
+  );
+  const chineseAt = payload.indexOf(Buffer.from("你"));
+  const splitAt = chineseAt + 1;
+  const pieces = [payload.subarray(0, splitAt), payload.subarray(splitAt, 70), payload.subarray(70)];
+  const body = new ReadableStream({
+    start(controller) {
+      for (const piece of pieces) controller.enqueue(new Uint8Array(piece));
+      controller.close();
+    },
+  });
+  const response = await inference({ access: "a", projectId: "p", signal,
+    body: { model: "m", stream: true, messages: [{ role: "user", content: "new" }] },
+    fetcher: async () => new Response(body, { headers: { "content-type": "text/event-stream" } }),
+  });
+  assert.match(await response.text(), /"content":"你好"/);
+});
+
+test("a half-received first block is not parsed as an invalid event", async () => {
+  const response = await inference({ access: "a", projectId: "p", signal,
+    body: { model: "m", stream: true, messages: [{ role: "user", content: "new" }] },
+    fetcher: async () => new Response(
+      'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+      + 'data: {"choices":[{"delta":{"content":"par',
+      { headers: { "content-type": "text/event-stream" } },
+    ),
+  });
+  assert.match(await response.text(), /"content":"ok"/);
+});
+
+test("non-streaming accepts data:[DONE] without a finish reason", async () => {
+  const response = await inference({ access: "a", projectId: "p", signal,
+    body: { model: "m", stream: false, messages: [{ role: "user", content: "new" }] },
+    fetcher: async () => new Response(
+      'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+      + 'data:[DONE]\n\n',
+      { headers: { "content-type": "text/event-stream" } },
+    ),
+  });
+  assert.equal((await response.json()).choices[0].message.content, "ok");
 });

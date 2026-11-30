@@ -46,7 +46,8 @@ const secrets = /Bearer\s+\S+|(?:pat|sat|oauth|czu)_[\w.-]+/gi;
 // request errors, some of them on an HTTP 200 body, so the wording has to be
 // inspected to tell a depleted account apart from a broken connection.
 const billingWording = /积分|额度|余额|资源点|权益|欠费|充值|quota|credit|balance|billing|insufficient/i;
-const loginWording = /登录|认证|未登录|未授权|无权限|无访问权限|forbidden|unauthor|not logged|login/i;
+const reauthWording = /未登录|未授权|认证失败|登录已失效|please log in|not logged|unauthor|login/i;
+const permissionWording = /无权限|无访问权限|权限不足|forbidden|permission denied/i;
 // Codes Coze uses when the OAuth credential behind a request is no longer valid.
 const reauthCodes = new Set(["700012006", "190000007", "1142900206"]);
 
@@ -61,12 +62,17 @@ export function cozeFailure({ code, message, status = 0, fallback = "扣子接�
   const key = String(code ?? "");
   const detail = redact(message) || fallback;
   let error;
-  if (reauthCodes.has(key) || status === 401 || status === 403
-      || (loginWording.test(detail) && !billingWording.test(detail))) {
+  if (status === 403) {
+    error = new CozeError(detail, 403);
+  } else if (reauthCodes.has(key) || status === 401
+      || (reauthWording.test(detail) && !billingWording.test(detail)
+        && !permissionWording.test(detail))) {
     error = new CozeError(`扣子登录状态已失效，请在 Magpie 中重新登录扣子直连。（${detail}）`, 401);
     // Magpie drops the stored credential on signIn so the next call reopens
     // the official authorization page instead of retrying a dead token.
     error.signIn = "expired";
+  } else if (permissionWording.test(detail)) {
+    error = new CozeError(detail, 403);
   } else if (billingWording.test(detail)) {
     error = new CozeError(
       `当前扣子账号的模型额度不足，请充值或改用有额度的账号。（${detail}）`, 429,
@@ -109,7 +115,7 @@ function cliFailure(exitCode, stderr) {
 
 // Regular commands print indented JSON. The session renderer writes one
 // compact JSON object per event, followed by an optional indented task record.
-function readRecords(stream, onRecord) {
+export function readRecords(stream, onRecord) {
   return (async () => {
     let partial = "";
     let last;
@@ -117,7 +123,11 @@ function readRecords(stream, onRecord) {
       if (!partial && !/^[{[]/.test(line)) continue;
       partial += line + "\n";
       if (partial.length > maxRecord) throw new CozeError("扣子返回的单条事件超过 8 MiB。");
-      if (!/^[}\]]/.test(line.trimEnd()) || (partial !== line + "\n" && line.trimEnd() !== "}" && line.trimEnd() !== "]")) continue;
+      const trimmed = line.trimEnd();
+      const singleLine = partial === line + "\n";
+      const closes = singleLine ? /[}\]]$/.test(trimmed)
+        : trimmed === "}" || trimmed === "]";
+      if (!closes) continue;
       try { last = JSON.parse(partial); }
       catch { throw new CozeError("扣子 CLI 返回了无效的 JSON 事件。"); }
       partial = "";
@@ -140,7 +150,10 @@ async function runCli(directory, env, args, { input = "", signal, onRecord } = {
   let stderr = "";
   child.stderr.setEncoding("utf8");
   child.stderr.on("data", (part) => { stderr = (stderr + part).slice(-8192); });
-  const closed = new Promise((resolve) => child.once("close", resolve));
+  const closed = new Promise((resolve) => {
+    child.once("close", resolve);
+    child.once("error", () => resolve(-1));
+  });
   const spawned = new Promise((resolve, reject) => {
     child.once("error", (error) => reject(new CozeError(
       error.code === "ENOENT" ? "找不到 Node.js，请安装 Node.js 22.13 或更新版本并重新打开 Magpie。" : "无法启动扣子 CLI。"
@@ -177,6 +190,7 @@ export async function withCli(access, fn) {
       HOME: profile, USERPROFILE: profile, COZE_CONFIG_FILE: join(profile, "config.json"),
       CI: "1", COZE_CLI_NO_UPDATE_NOTIFIER: "1", COZE_CLI_NO_SKILL_NOTIFIER: "1",
       COZE_DISABLE_TELEMETRY: "true", NO_COLOR: "1",
+      ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
     });
     if (access) env.COZE_API_TOKEN = access;
     return await fn((args, options) => runCli(work, env, args, options));

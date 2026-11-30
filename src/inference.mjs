@@ -63,9 +63,13 @@ function parseEvent(block) {
 // first event is buffered and checked before Magpie is told the request
 // succeeded. Otherwise the failure reaches the client as an empty reply.
 async function withDone(response) {
+  if (!response.body) {
+    throw new CozeError("扣子直连模型没有返回可读取的回复。", 502);
+  }
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
+  const chunks = [];
   let head = "";
   let ended = false;
   for (;;) {
@@ -75,24 +79,27 @@ async function withDone(response) {
       ended = true;
       break;
     }
+    chunks.push(value);
     head += decoder.decode(value, { stream: true });
-    if (head.includes("\n\n")) break;
+    if (/\r?\n\r?\n/.test(head)) break;
   }
-  const events = head.split(/\r?\n\r?\n/).map(parseEvent).filter(Boolean);
+  const blocks = head.split(/\r?\n\r?\n/);
+  if (!ended) blocks.pop();
+  const events = blocks.map(parseEvent).filter(Boolean);
   const rejected = events.find(event => event.error);
   if (rejected) {
     await reader.cancel().catch(() => {});
     throw failure(rejected, response.status);
   }
   if (!events.length && ended) {
+    await reader.cancel().catch(() => {});
     throw new CozeError("扣子直连模型没有返回可读取的回复。", 502);
   }
-  const buffered = encoder.encode(head);
   let tail = head.slice(-256);
   const body = new ReadableStream({
     async start(controller) {
       try {
-        controller.enqueue(buffered);
+        for (const chunk of chunks) controller.enqueue(chunk);
         for (;;) {
           const { done, value } = await reader.read();
           if (done) break;
@@ -134,7 +141,9 @@ export async function inference({ access, projectId, body, signal, fetcher = fet
   let done = false;
   for (const block of text.split(/\r?\n\r?\n/)) {
     if (!block.trim()) continue;
-    if (block.includes("data: [DONE]")) done = true;
+    if (block.split(/\r?\n/).some(line =>
+      line.startsWith("data:") && line.slice(5).trim() === "[DONE]"
+    )) done = true;
     const event = parseEvent(block);
     if (event?.error) throw failure(event, 502);
     const choice = event?.choices?.[0];

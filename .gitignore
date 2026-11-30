@@ -2,3 +2,4 @@ node_modules/
 *.tgz
 work/
 tools/
+dsh-plugin/
