@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { CozeError, cozeFailure, errorBody } from "./cli.mjs";
+import { createToolCallParser, createToolTag, toolInstructions } from "./tool-protocol.mjs";
 
 const CODE_ORIGIN = "https://code.coze.cn";
 const WEB_ORIGIN = "https://www.coze.cn";
@@ -123,6 +124,7 @@ async function frontierDevice(access, signal, fetcher) {
 
 function contentText(content) {
   if (typeof content === "string") return content;
+  if (content === null || content === undefined) return "";
   if (!Array.isArray(content) || !content.every(part =>
     part?.type === "text" && typeof part.text === "string"
   )) {
@@ -131,16 +133,44 @@ function contentText(content) {
   return content.map(part => part.text).join("");
 }
 
-export function projectPrompt(messages) {
+export function projectPrompt(messages, toolOptions) {
   const transcript = messages.map(message => {
-    const role = message.role.toUpperCase();
-    return `[${role}]\n${contentText(message.content)}`;
+    if (message.role === "assistant" && message.tool_calls?.length) {
+      const calls = message.tool_calls.map(call =>
+        `[ASSISTANT_TOOL_CALL id="${call.id}" name="${call.function.name}"]\n${call.function.arguments}`
+      ).join("\n");
+      const text = contentText(message.content);
+      const body = text ? `[ASSISTANT]\n${text}` : "";
+      return body ? `${body}\n${calls}` : calls;
+    }
+    if (message.role === "tool") {
+      const id = message.tool_call_id ? ` tool_call_id="${message.tool_call_id}"` : "";
+      const name = message.name ? ` name="${message.name}"` : "";
+      return `[TOOL_RESULT${id}${name}]\n${contentText(message.content)}`;
+    }
+    return `[${message.role.toUpperCase()}]\n${contentText(message.content)}`;
   }).join("\n\n");
+  const active = toolOptions?.active === true;
+  const head = active
+    ? [
+      "这是一个由 Magpie 转发的模型推理请求，不是编程任务。",
+      "请把下面的客户端对话记录作为完整上下文，回答最后一条消息。",
+      "如果需要调用客户端工具，请按下面规定的标签格式输出；否则直接给出回复。",
+      "不要修改项目文件，也不要把任务继续交给其他代理。",
+      "只输出回复本身，不要复述角色标签或这段说明。",
+    ]
+    : [
+      "这是一个由 Magpie 转发的纯文本模型推理请求，不是编程任务。",
+      "请把下面的客户端对话记录作为完整上下文，直接回答最后一条 USER 消息。",
+      "不要使用或调用任何工具，不要修改项目文件，也不要把任务继续交给其他代理。",
+      "只输出 ASSISTANT 下一条回复本身，不要复述角色标签或这段说明。",
+    ];
+  const instructions = active
+    ? ["", "===== CLIENT TOOL INSTRUCTIONS START =====", toolInstructions(toolOptions), "===== CLIENT TOOL INSTRUCTIONS END ====="]
+    : [];
   return [
-    "这是一个由 Magpie 转发的纯文本模型推理请求，不是编程任务。",
-    "请把下面的客户端对话记录作为完整上下文，直接回答最后一条 USER 消息。",
-    "不要使用或调用任何工具，不要修改项目文件，也不要把任务继续交给其他代理。",
-    "只输出 ASSISTANT 下一条回复本身，不要复述角色标签或这段说明。",
+    ...head,
+    ...instructions,
     "",
     "===== CLIENT CONVERSATION START =====",
     transcript,
@@ -325,7 +355,7 @@ function replyDelta(event) {
   return null;
 }
 
-function openStream(events, { model, cleanup, signal }) {
+function openStream(events, { model, cleanup, signal, parser }) {
   const id = "chatcmpl-" + randomUUID().replaceAll("-", "");
   const created = Math.floor(Date.now() / 1000);
   const encoder = new TextEncoder();
@@ -356,15 +386,40 @@ function openStream(events, { model, cleanup, signal }) {
         for await (const event of events) {
           const error = eventError(event);
           if (error) throw error;
-          const delta = replyDelta(event);
-          if (delta) {
-            hasContent = true;
-            controller.enqueue(encoder.encode(chunk({ id, created, model, delta })));
+          if (event.type === "answer" && parser) {
+            for (const parsed of parser.push(String(event.content?.answer ?? ""))) {
+              if (parsed.type === "text") {
+                hasContent = true;
+                controller.enqueue(encoder.encode(chunk({
+                  id, created, model, delta: { content: parsed.text },
+                })));
+              } else {
+                hasContent = true;
+                controller.enqueue(encoder.encode(chunk({
+                  id, created, model, delta: { tool_calls: [parsed.call] },
+                })));
+              }
+            }
+          } else {
+            const delta = replyDelta(event);
+            if (delta) {
+              hasContent = true;
+              controller.enqueue(encoder.encode(chunk({ id, created, model, delta })));
+            }
           }
           if (event.type === "message_end") {
             emittedFinish = true;
+            for (const parsed of parser?.flush() ?? []) {
+              if (parsed.type !== "text" || !parsed.text) continue;
+              hasContent = true;
+              controller.enqueue(encoder.encode(chunk({
+                id, created, model, delta: { content: parsed.text },
+              })));
+            }
             controller.enqueue(encoder.encode(chunk({
-              id, created, model, delta: {}, finishReason: "stop", usage: usageOf(event),
+              id, created, model, delta: {},
+              finishReason: parser?.toolCalls ? "tool_calls" : "stop",
+              usage: usageOf(event),
             })));
           }
         }
@@ -407,32 +462,51 @@ function openStream(events, { model, cleanup, signal }) {
   });
 }
 
-async function collectReply(events, model) {
+async function collectReply(events, model, parser) {
   let content = "";
   let reasoning = "";
   let usage;
   let ended = false;
+  const toolCalls = [];
   for await (const event of events) {
     const error = eventError(event);
     if (error) throw error;
-    const delta = replyDelta(event);
-    if (delta?.reasoning_content) reasoning += delta.reasoning_content;
-    if (delta?.content) content += delta.content;
+    if (event.type === "answer" && parser) {
+      for (const parsed of parser.push(String(event.content?.answer ?? ""))) {
+        if (parsed.type === "text") content += parsed.text;
+        else toolCalls.push(parsed.call);
+      }
+    } else {
+      const delta = replyDelta(event);
+      if (delta?.reasoning_content) reasoning += delta.reasoning_content;
+      if (delta?.content) content += delta.content;
+    }
     if (event.type === "message_end") {
       ended = true;
       usage = usageOf(event) ?? usage;
     }
   }
   if (!ended) throw new CozeError("扣子扩展模型在回复完成前断开了连接。", 502);
-  if (!content && !reasoning) throw new CozeError("扣子扩展模型未返回文本。", 502);
-  const message = { role: "assistant", content };
+  for (const parsed of parser?.flush() ?? []) {
+    if (parsed.type === "text") content += parsed.text;
+    else toolCalls.push(parsed.call);
+  }
+  if (!content && !reasoning && !toolCalls.length) {
+    throw new CozeError("扣子扩展模型未返回文本。", 502);
+  }
+  const message = { role: "assistant", content: content || (toolCalls.length ? null : "") };
   if (reasoning) message.reasoning_content = reasoning;
+  if (toolCalls.length) {
+    message.tool_calls = toolCalls.map(call => ({
+      id: call.id, type: call.type, function: call.function,
+    }));
+  }
   return {
     id: "chatcmpl-" + randomUUID().replaceAll("-", ""),
     object: "chat.completion",
     created: Math.floor(Date.now() / 1000),
     model,
-    choices: [{ index: 0, message, finish_reason: "stop" }],
+    choices: [{ index: 0, message, finish_reason: toolCalls.length ? "tool_calls" : "stop" }],
     ...(usage ? { usage } : {}),
   };
 }
@@ -470,11 +544,22 @@ export async function projectReply({
   projectId,
   model,
   messages,
+  toolOptions,
   stream = false,
   signal,
   fetcher = fetch,
 }) {
-  const prompt = projectPrompt(messages);
+  const tools = toolOptions?.active ? toolOptions : null;
+  const effective = tools ? { ...tools, tag: createToolTag() } : null;
+  const prompt = projectPrompt(messages, effective);
+  const parser = effective
+    ? createToolCallParser({
+      tag: effective.tag,
+      allowedNames: effective.tools.map(tool => tool.function.name),
+      forcedName: typeof effective.toolChoice === "object" ? effective.toolChoice.function.name : "",
+      parallelToolCalls: effective.parallelToolCalls !== false,
+    })
+    : null;
   let conversationId;
   let cleanupStarted = false;
   const cleanup = async () => {
@@ -507,9 +592,11 @@ export async function projectReply({
     // successful reply with no text.
     const first = await acceptedEvents(events);
     const replay = replayEvents(first, events);
-    if (stream) return openStream(replay, { model, cleanup, signal });
+    if (stream) {
+      return openStream(replay, { model, cleanup, signal, parser });
+    }
     try {
-      return Response.json(await collectReply(replay, model));
+      return Response.json(await collectReply(replay, model, parser));
     } finally {
       await cleanup();
     }

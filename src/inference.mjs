@@ -1,4 +1,5 @@
 import { CozeError, cozeFailure, redact } from "./cli.mjs";
+import { normalizeTools } from "./tool-protocol.mjs";
 
 const origin = "https://integration.coze.cn";
 const cataloguePath = "/api/v1/integration/llm/models/list";
@@ -42,7 +43,14 @@ export async function readInferenceModels({ access, projectId, signal, fetcher =
   return data.data.model_info_list;
 }
 
-function directBody(body, stream) {
+/**
+ * Build the request body for the direct channel.
+ * @param body - the request body.
+ * @param stream - whether the client asked for a stream.
+ * @param toolOptions - the normalized tool declarations.
+ * @returns the upstream request body.
+ */
+export function directBody(body, stream, toolOptions = normalizeTools(body)) {
   const allowed = [
     "messages", "temperature", "top_p", "frequency_penalty", "presence_penalty",
     "max_tokens", "max_completion_tokens", "response_format", "reasoning_effort",
@@ -50,6 +58,15 @@ function directBody(body, stream) {
   ];
   const out = { model: body.model, stream };
   for (const key of allowed) if (body[key] !== undefined) out[key] = body[key];
+  if (toolOptions.active) {
+    out.tools = toolOptions.tools;
+    out.tool_choice = toolOptions.toolChoice;
+    if (toolOptions.parallelToolCalls === false) out.parallel_tool_calls = false;
+  }
+  // Some gateways reject the `developer` role, so it travels as `system`.
+  out.messages = (out.messages ?? []).map(message =>
+    message?.role === "developer" ? { ...message, role: "system" } : message
+  );
   return out;
 }
 
@@ -120,15 +137,31 @@ async function withDone(response) {
   return new Response(body, { headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache" } });
 }
 
+// Merge the tool call deltas of one turn, which arrive split by index.
+function mergeToolCalls(target, deltas) {
+  for (const delta of deltas ?? []) {
+    const index = Number.isInteger(delta?.index) ? delta.index : target.size;
+    const entry = target.get(index) ?? {
+      index, id: "", type: "function", function: { name: "", arguments: "" },
+    };
+    if (typeof delta.id === "string" && delta.id) entry.id = delta.id;
+    if (typeof delta.type === "string" && delta.type) entry.type = delta.type;
+    if (typeof delta.function?.name === "string") entry.function.name += delta.function.name;
+    if (typeof delta.function?.arguments === "string") entry.function.arguments += delta.function.arguments;
+    target.set(index, entry);
+  }
+}
+
 export async function inference({ access, projectId, body, signal, fetcher = fetch }) {
   const stream = body.stream === true;
+  const toolOptions = normalizeTools(body);
   const response = await fetcher(origin + chatPath, {
     method: "POST", redirect: "error",
     headers: {
       ...projectHeaders(projectId), Authorization: "Bearer " + access, "Content-Type": "application/json",
       Accept: "text/event-stream",
     },
-    body: JSON.stringify(directBody(body, true)), signal,
+    body: JSON.stringify(directBody(body, true, toolOptions)), signal,
   });
   if (!response.ok) throw failure(await readJson(response), response.status);
   if (stream) return withDone(response);
@@ -139,6 +172,7 @@ export async function inference({ access, projectId, body, signal, fetcher = fet
   let finish = null;
   let usage;
   let done = false;
+  const toolCalls = new Map();
   for (const block of text.split(/\r?\n\r?\n/)) {
     if (!block.trim()) continue;
     if (block.split(/\r?\n/).some(line =>
@@ -150,14 +184,26 @@ export async function inference({ access, projectId, body, signal, fetcher = fet
     if (choice) {
       content += choice.delta?.content ?? "";
       reasoning += choice.delta?.reasoning_content ?? "";
+      mergeToolCalls(toolCalls, choice.delta?.tool_calls);
       finish = choice.finish_reason ?? finish;
     }
     usage = event?.usage ?? usage;
   }
   if (!done && !finish) throw new CozeError("扣子直连模型在本轮完成前断开了连接。", 502);
-  if (!content && !reasoning) throw new CozeError("扣子直连模型未返回文本。", 502);
-  const message = { role: "assistant", content };
+  const calls = [...toolCalls.values()].sort((left, right) => left.index - right.index);
+  if (!content && !reasoning && !calls.length) {
+    throw new CozeError("扣子直连模型未返回文本。", 502);
+  }
+  const message = { role: "assistant", content: content || (calls.length ? null : "") };
   if (reasoning) message.reasoning_content = reasoning;
+  if (calls.length) {
+    message.tool_calls = calls.map(call => ({
+      id: call.id || `call_${call.index}`,
+      type: call.type,
+      function: { name: call.function.name, arguments: call.function.arguments || "{}" },
+    }));
+    finish = finish || "tool_calls";
+  }
   return Response.json({
     id: "coze-direct", object: "chat.completion", created: Math.floor(Date.now() / 1000), model: body.model,
     choices: [{ index: 0, message, finish_reason: finish || "stop" }],

@@ -1,12 +1,20 @@
 {
   "name": "magpie-coze-home",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "在 Magpie 中登录扣子中国站账号，动态刷新全部可用模型且不写入网页主对话",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",
-  "files": ["index.mjs", "src", "README.md"],
-  "keywords": ["magpie", "opencode-plugin", "coze"],
+  "files": [
+    "index.mjs",
+    "src",
+    "README.md"
+  ],
+  "keywords": [
+    "magpie",
+    "opencode-plugin",
+    "coze"
+  ],
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -18,7 +26,13 @@
     "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PGRlZnM+PGxpbmVhckdyYWRpZW50IGlkPSJnIiB4MT0iMCIgeTE9IjAiIHgyPSIxIiB5Mj0iMSI+PHN0b3Agb2Zmc2V0PSIwIiBzdG9wLWNvbG9yPSIjNEQ2QkZFIi8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjOEE1Q0Y2Ii8+PC9saW5lYXJHcmFkaWVudD48L2RlZnM+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTUiIGZpbGw9InVybCgjZykiLz48cGF0aCBkPSJNMTcgMTloMjFjNSAwIDkgNCA5IDl2OWMwIDUtNCA5LTkgOUgyN2wtMTEgOHYtOGMtNC0xLTctNS03LTl2LTljMC01IDQtOSA4LTl6IiBmaWxsPSJub25lIiBzdHJva2U9IiNmZmYiIHN0cm9rZS13aWR0aD0iNCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIvPjxjaXJjbGUgY3g9IjI0IiBjeT0iMzMiIHI9IjMiIGZpbGw9IiNmZmYiLz48Y2lyY2xlIGN4PSIzNSIgY3k9IjMzIiByPSIzIiBmaWxsPSIjZmZmIi8+PC9zdmc+",
     "maxConcurrency": 4
   },
-  "engines": { "node": ">=22.13" },
-  "dependencies": { "@coze/cli": "0.3.11" },
-  "scripts": { "test": "node --test test/*.test.mjs" }
+  "engines": {
+    "node": ">=22.13"
+  },
+  "dependencies": {
+    "@coze/cli": "0.3.11"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
 }

@@ -51,7 +51,7 @@ function modelChoice(row, route) {
   return {
     id: row.name || row.model_id,
     name: row.display_name || row.show_name || row.model_name || row.name || row.model_id,
-    tool_call: false,
+    tool_call: true,
     attachment,
     reasoning,
     temperature,
@@ -60,7 +60,7 @@ function modelChoice(row, route) {
       temperature,
       reasoning,
       attachment,
-      toolcall: false,
+      toolcall: true,
       input: Object.fromEntries(
         ["text", "image", "audio", "video", "pdf"].map(type => [
           type, inputs.includes(type) || (type === "pdf" && inputs.includes("file")),
@@ -137,9 +137,14 @@ async function existingProject(access, signal, { listProjects, cli }) {
     /^\d+$/.test(String(row?.id ?? row?.project_id ?? ""))
   );
   // The CLI billing project and low-code Bots can appear in this list, but
-  // neither exposes the Coze Coding model route used by this provider.
-  const project = valid.find(isCodingProject) ?? valid[0];
-  return project ? String(project.id ?? project.project_id) : "";
+  // neither exposes the Coze Coding model route used by this provider. Only a
+  // row that does not declare its type at all may serve as the fallback,
+  // because picking a known non-coding project makes Coze answer HTTP 400.
+  const coding = valid.find(isCodingProject);
+  if (coding) return String(coding.id ?? coding.project_id);
+  const untyped = valid.find(row => !row?.type && row?.project_type === undefined);
+  if (untyped) return String(untyped.id ?? untyped.project_id);
+  return "";
 }
 
 async function createdProject(access, signal, { cli }) {

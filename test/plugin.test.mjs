@@ -15,7 +15,7 @@ test("plugin exposes one direct Coze provider and the official CLI client ID", a
   const config = {};
   await hooks.config(config);
   assert.equal(hooks.provider.id, "coze-home");
-  assert.equal(config.provider["coze-home"].models["doubao-seed-2-1-turbo-260628"].tool_call, false);
+  assert.equal(config.provider["coze-home"].models["doubao-seed-2-1-turbo-260628"].tool_call, true);
   assert.equal(hooks.auth.methods[0].type, "oauth");
   const info = await withCli(null, run => run(["config", "get", "clientId"]));
   assert.match(info.value, /\.app\.coze$/);
@@ -91,11 +91,9 @@ test("default model metadata does not leak into other models", async () => {
   assert.equal(live.l2.id, "l2");
 });
 
-test("client tools, empty histories and hidden upstream errors are rejected", async () => {
+test("empty histories and hidden upstream errors are rejected", async () => {
   assert.throws(() => messagesOf({ model: "m", messages: [] }), { status: 400 });
-  assert.throws(() => messagesOf({ model: "m", messages: [{ role: "user", content: "hello" }],
-    tools: [{ type: "function" }] }), { status: 400 });
-  assert.throws(() => messagesOf({ model: "m", messages: [{ role: "user", tool_calls: [{}], content: "hello" }] }), { status: 400 });
+  assert.throws(() => messagesOf({ model: "m", messages: [{ role: "user", content: "hello" }], n: 2 }), { status: 400 });
   const hooks = createProvider({ catalog: async () => new Map(), reply: async () => { throw new CozeError("token expired", 401); } });
   const loader = await hooks.auth.loader(() => auth);
   const response = await loader.fetch(loader.baseURL + "/chat/completions", { method: "POST",

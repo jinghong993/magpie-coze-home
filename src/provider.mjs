@@ -1,6 +1,6 @@
 import { authorize, refresh } from "./auth.mjs";
 import { CozeError, errorBody } from "./cli.mjs";
-import { directReply, messagesOf } from "./home.mjs";
+import { directReply, requestOf } from "./home.mjs";
 import { DEFAULT_MODEL, directModels, MODEL } from "./models.mjs";
 
 const baseURL = "https://coze-home.invalid/v1";
@@ -22,11 +22,11 @@ export function createProvider({ reply = directReply, catalog = directModels } =
         options: { baseURL, ...prior.options },
         models: {
           [DEFAULT_MODEL]: {
-            name: "Doubao-Seed-2.1-turbo", tool_call: false, attachment: true,
+            name: "Doubao-Seed-2.1-turbo", tool_call: true, attachment: true,
             reasoning: true, temperature: true,
             modalities: { input: ["text", "image", "file"], output: ["text"] },
             capabilities: {
-              temperature: true, reasoning: true, attachment: true, toolcall: false,
+              temperature: true, reasoning: true, attachment: true, toolcall: true,
               input: { text: true, image: true, audio: false, video: false, pdf: true },
               output: { text: true, image: false, audio: false, video: false, pdf: false },
               interleaved: false,
@@ -89,12 +89,22 @@ export function createProvider({ reply = directReply, catalog = directModels } =
               let body;
               try { body = await req.json(); } catch { throw new CozeError("请求正文需要为 JSON。", 400); }
               if (!body || typeof body !== "object" || Array.isArray(body)) throw new CozeError("请求正文需要为 JSON 对象。", 400);
-              const messages = messagesOf(body);
+              const { messages, toolOptions } = requestOf(body);
               const auth = await getAuth();
               if (auth?.type !== "oauth" || !auth.access) {
                 throw new CozeError("请先在 Magpie 的扣子直连供应商中登录。", 401);
               }
-              return await reply({ access: auth.access, body: { ...body, messages }, signal: req.signal });
+              return await reply({
+                access: auth.access,
+                body: {
+                  ...body,
+                  messages,
+                  tools: toolOptions.tools,
+                  tool_choice: toolOptions.toolChoice,
+                  parallel_tool_calls: toolOptions.parallelToolCalls,
+                },
+                signal: req.signal,
+              });
             } catch (cause) {
               const error = failure(cause);
               return Response.json(errorBody(error), { status: error.status });

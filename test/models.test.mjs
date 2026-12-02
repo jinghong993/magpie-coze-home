@@ -101,8 +101,8 @@ test("catalog refreshes all accessible project models and merges low-cost direct
     "doubao-seed-2-0-pro-260215",
   ]);
   assert.equal(models.get("glm-5.3-flash").reasoning, true);
-  assert.equal(models.get("glm-5.3-flash").tool_call, false);
-  assert.equal(models.get("glm-5.3-flash").capabilities.toolcall, false);
+  assert.equal(models.get("glm-5.3-flash").tool_call, true);
+  assert.equal(models.get("glm-5.3-flash").capabilities.toolcall, true);
   assert.deepEqual(models.get("glm-5.3-flash").modalities.input, ["text"]);
   assert.equal(models.get("doubao-seed-2-0-pro-260215").temperature, true);
   assert.equal(models.get("doubao-seed-2-0-pro-260215").capabilities.input.pdf, true);
@@ -122,6 +122,23 @@ test("project scope rejects a non-numeric project id", async () => {
   });
 });
 
+test("a known non-coding project is never used as the authorization scope", async () => {
+  delete process.env.COZE_PROJECT_ID;
+  const projects = [
+    { id: "7000000000000000011", name: "helper bot", type: "bot" },
+    { id: "7000000000000000012", name: "billing", project_type: 0 },
+  ];
+  const empty = await resolveProject("bot-only-account", signal, {
+    listProjects: async () => projects,
+  }).catch(error => error);
+  assert.equal(empty.status, 409);
+  assert.match(empty.message, /COZE_AUTO_CREATE_PROJECT/);
+
+  const untyped = await resolveProject("untyped-account", signal, {
+    listProjects: async () => [{ id: "7000000000000000013", name: "no type" }],
+  });
+  assert.equal(untyped, "7000000000000000013");
+});
 test("a refresh replaces stale model routes", async () => {
   const makeFetcher = (integrationRows) => async (url) => {
     if (url.endsWith("/get_vibe_project")) {
