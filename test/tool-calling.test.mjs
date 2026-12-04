@@ -80,6 +80,59 @@ test("the direct channel passes the tools through and normalizes the developer r
   assert.equal(sent.messages[1].role, "user");
 });
 
+async function sentMessages(messages) {
+  let sent;
+  await inference({
+    access: "a", projectId: "p", signal: new AbortController().signal,
+    body: { model: "m", stream: true, messages },
+    fetcher: async (_url, init) => {
+      sent = JSON.parse(init.body);
+      return new Response(
+        'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    },
+  });
+  return sent.messages;
+}
+
+test("a mid-conversation developer message joins the leading system message", async () => {
+  const messages = await sentMessages([
+    { role: "system", content: "基础规则" },
+    { role: "user", content: "北京天气" },
+    { role: "developer", content: "已注册 mcp__freecad 工具命名空间" },
+    { role: "user", content: "继续" },
+  ]);
+  assert.equal(messages.length, 3);
+  assert.equal(messages[0].role, "system");
+  assert.equal(messages[0].content, "基础规则\n\n已注册 mcp__freecad 工具命名空间");
+  assert.equal(messages[1].role, "user");
+  assert.equal(messages[2].role, "user");
+  assert.ok(messages.every(message => message.role !== "developer"));
+});
+
+test("a mid-conversation developer message creates a leading system message", async () => {
+  const messages = await sentMessages([
+    { role: "user", content: "北京天气" },
+    { role: "developer", content: "已注册 mcp__freecad 工具命名空间" },
+  ]);
+  assert.equal(messages.length, 2);
+  assert.equal(messages[0].role, "system");
+  assert.equal(messages[0].content, "已注册 mcp__freecad 工具命名空间");
+  assert.equal(messages[1].role, "user");
+});
+
+test("a leading developer message stays a system message in place", async () => {
+  const messages = await sentMessages([
+    { role: "developer", content: "规则" },
+    { role: "user", content: "北京天气" },
+  ]);
+  assert.equal(messages.length, 2);
+  assert.equal(messages[0].role, "system");
+  assert.equal(messages[0].content, "规则");
+  assert.equal(messages[1].role, "user");
+});
+
 test("a direct tool call without any text is a successful reply", async () => {
   const response = await inference({
     access: "a", projectId: "p", signal: new AbortController().signal,

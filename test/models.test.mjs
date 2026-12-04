@@ -290,6 +290,48 @@ test("native integration models upgrade the route and keep their project alias",
   assert.match(models.get("seed-2.1-turbo-paid").description, /原生工具调用通道/);
 });
 
+const mixedCatalog = () => async (url) => {
+  if (url.endsWith("/get_vibe_project")) {
+    return Response.json({ code: 0, data: { project_info: {
+      project_type: 9, space_id: "7000000000000000009", project_id: 123,
+    } } });
+  }
+  if (url.endsWith("/v1/api/project/model_list")) {
+    return Response.json({ code: 0, model_list: [
+      projectRow("glm-5.3-flash", "GLM-5.3-Flash"),
+      projectRow("seed-2.1-turbo-paid", "Doubao-Seed-2.1-turbo"),
+    ] });
+  }
+  return Response.json({ code: 0, data: { model_info_list: [
+    row("doubao-seed-2-1-turbo-260628", "Doubao-Seed-2.1-turbo"),
+  ] } });
+};
+
+test("COZE_NATIVE_ONLY keeps only the native tool-call models", async () => {
+  delete process.env.COZE_NATIVE_ONLY;
+  const all = await directModels("native-only-off", signal, {
+    projectId: "123", fetcher: mixedCatalog(),
+  });
+  assert.deepEqual([...all.keys()], ["glm-5.3-flash", "seed-2.1-turbo-paid"]);
+  assert.equal(routeOfModel("glm-5.3-flash"), "project");
+  assert.equal(routeOfModel("seed-2.1-turbo-paid"), "integration");
+  assert.match(all.get("glm-5.3-flash").description,
+    /云端桥接通道（支持工具调用，部分模型多工具可能受云端限制）/);
+  assert.match(all.get("seed-2.1-turbo-paid").description, /原生工具调用通道/);
+
+  process.env.COZE_NATIVE_ONLY = "1";
+  try {
+    const native = await directModels("native-only-on", signal, {
+      projectId: "123", fetcher: mixedCatalog(),
+    });
+    assert.deepEqual([...native.keys()], ["seed-2.1-turbo-paid"]);
+    assert.equal(routeOfModel("seed-2.1-turbo-paid"), "integration");
+    assert.equal(native.has("glm-5.3-flash"), false);
+  } finally {
+    delete process.env.COZE_NATIVE_ONLY;
+  }
+});
+
 test("direct replies call the aliased upstream model but echo the client model", async () => {
   await directModels("reply-access", signal, { projectId: "123", fetcher: nativeCatalog() });
   const sent = [];

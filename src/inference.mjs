@@ -63,10 +63,52 @@ export function directBody(body, stream, toolOptions = normalizeTools(body)) {
     out.tool_choice = toolOptions.toolChoice;
     if (toolOptions.parallelToolCalls === false) out.parallel_tool_calls = false;
   }
-  // Some gateways reject the `developer` role, so it travels as `system`.
-  out.messages = (out.messages ?? []).map(message =>
-    message?.role === "developer" ? { ...message, role: "system" } : message
-  );
+  out.messages = normalizeDeveloperRoles(out.messages ?? []);
+  return out;
+}
+
+// Some gateways reject the `developer` role, so it travels as `system`. A
+// developer message that Codex inserts in the middle of the conversation
+// would become a trailing system message that some models answer instead of
+// the user, so such a message is merged into the leading system message.
+function normalizeDeveloperRoles(messages) {
+  const list = Array.isArray(messages) ? messages : [];
+  const out = [];
+  const merged = [];
+  let headSystem = -1;
+  let conversationStarted = false;
+  for (const message of list) {
+    const role = message?.role;
+    if (role === "system" && headSystem < 0) headSystem = out.length;
+    if (role === "user" || role === "assistant" || role === "tool") {
+      conversationStarted = true;
+    }
+    if (role !== "developer") {
+      out.push(message);
+      continue;
+    }
+    if (!conversationStarted) {
+      // A leading developer message keeps its place as a system message.
+      out.push({ ...message, role: "system" });
+      if (headSystem < 0) headSystem = out.length - 1;
+      continue;
+    }
+    if (typeof message.content === "string") {
+      merged.push(message.content);
+      continue;
+    }
+    // A multimodal developer message keeps its place so no data is lost.
+    out.push({ ...message, role: "system" });
+  }
+  if (merged.length) {
+    const text = merged.join("\n\n");
+    const head = headSystem >= 0 ? out[headSystem] : null;
+    if (head && typeof head.content === "string") {
+      out[headSystem] = { ...head, content: `${head.content}\n\n${text}` };
+    } else {
+      out.unshift({ role: "system", content: text });
+    }
+  }
   return out;
 }
 

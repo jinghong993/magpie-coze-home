@@ -55,9 +55,9 @@ test("an assistant message with text and tool calls separates them", () => {
       tool_calls: [{ id: "call_1", type: "function", function: { name: "get_weather", arguments: '{"city":"北京"}' } }],
     },
   ], { active: false });
-  assert.match(prompt, /\[ASSISTANT]\n我查一下/);
-  assert.match(prompt, /\[ASSISTANT_TOOL_CALL id="call_1" name="get_weather"]\n\{"city":"北京"\}/);
-  assert.match(prompt, /\[ASSISTANT]\n我查一下\n\[ASSISTANT_TOOL_CALL/);
+  assert.match(prompt, /助手：\n我查一下/);
+  assert.match(prompt, /助手请求调用接口（id="call_1"，名称="get_weather"）：\n\{"city":"北京"\}/);
+  assert.match(prompt, /助手：\n我查一下\n助手请求调用接口/);
 });
 
 test("the tool call size counts towards the request limit", () => {

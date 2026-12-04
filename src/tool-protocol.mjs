@@ -92,10 +92,20 @@ export function normalizeTools(body) {
  * Build a per-request tag so a model reply cannot be confused with client code
  * and so a tag injected through the conversation cannot be predicted.
  * @param prefix - tag prefix.
+ * @param blockedTags - tags that already appear in the conversation.
  * @returns the tag name.
  */
-export function createToolTag(prefix = "coze_tool_call") {
-  return `${prefix}_${randomBytes(2).toString("hex")}`;
+export function createToolTag(prefix = "coze_tool_call", blockedTags = new Set()) {
+  const blocked = blockedTags instanceof Set
+    ? blockedTags
+    : new Set(Array.isArray(blockedTags) ? blockedTags : []);
+  for (let attempt = 0; attempt < 16; attempt += 1) {
+    const tag = `${prefix}_${randomBytes(2).toString("hex")}`;
+    if (!blocked.has(tag)) return tag;
+  }
+  // A collision with a blocked tag is practically impossible, so a wider
+  // random suffix is used instead of ever reusing a rejected tag.
+  return `${prefix}_${randomBytes(4).toString("hex")}`;
 }
 
 const SCHEMA_META = new Set(["$schema", "$id", "$comment", "examples", "default"]);
@@ -246,14 +256,15 @@ export function describeTool(tool) {
  * @returns the instruction text.
  */
 export function toolInstructions({ tools, toolChoice, parallelToolCalls, tag }) {
-  const open = `<${tag}>`;
-  const close = `</${tag}>`;
+  const named = typeof tag === "string" && tag.trim();
+  const open = named ? `<${tag}>` : "";
+  const close = named ? `</${tag}>` : "";
   const rules = [
     "你可以直接回答用户，也可以请求调用客户端提供的工具。",
     parallelToolCalls
       ? "调用工具时，输出一个或多个标签，每个标签内是合法的 JSON 对象，例如："
       : "调用工具时，只输出一个标签，标签内是合法的 JSON 对象，例如：",
-    `${open}{"name":"工具名","arguments":{"参数名":"参数值"}}${close}`,
+    ...(named ? [`${open}{"name":"工具名","arguments":{"参数名":"参数值"}}${close}`] : []),
     "标签内不要使用 Markdown 代码块，不要在标签前后添加解释文字。",
     "输出工具调用后立即停止，不要编造工具的执行结果。",
   ];
@@ -270,7 +281,7 @@ export function toolInstructions({ tools, toolChoice, parallelToolCalls, tag }) 
   rules.push("参数签名中 * 表示必填，? 表示可选。");
   rules.push("工具参数是 JSON 字符串值：多行代码中的换行用 \\n，双引号用 \\\"，反斜杠用 \\\\。");
   rules.push("工具调用决策请保持简短，直接按规定标签输出，不要展开长篇推理过程。");
-  rules.push("不要调用扣子平台自带的工具，也不要修改扣子编程项目中的文件。");
+  rules.push("这些接口由本地客户端执行，无需使用当前工作区的文件或内置工具，也不要编造接口返回结果。");
   return ["可用工具：", ...tools.map(describeTool), "", "输出规则：", ...rules.map(rule => `- ${rule}`)].join("\n");
 }
 
@@ -396,16 +407,31 @@ export function createToolCallParser({
   parallelToolCalls = true,
   toolChoice = "auto",
   makeId = () => `call_${randomBytes(12).toString("hex")}`,
+  allowPrefixFallback = false,
+  tagPrefix = "coze_tool_call_",
+  blockedTags = new Set(),
 }) {
-  const open = `<${tag}>`;
-  const closePattern = new RegExp(`</\\s*${escapeRegExp(tag)}\\s*>`);
+  const blocked = blockedTags instanceof Set
+    ? blockedTags
+    : new Set(Array.isArray(blockedTags) ? blockedTags : []);
+  // The same-prefix fallback only applies when the round tag itself carries
+  // the shared prefix. Otherwise the exact tag stays the only marker.
+  const prefixScan = allowPrefixFallback && tag.startsWith(tagPrefix);
+  const marker = prefixScan ? `<${tagPrefix}` : `<${tag}>`;
+  const tagPattern = prefixScan
+    ? new RegExp(`^<(${escapeRegExp(tagPrefix)}[A-Za-z0-9_-]{1,24})>`)
+    : new RegExp(`^<(${escapeRegExp(tag)})>`);
   // One buffer holds whatever has not been consumed yet, so a marker split
   // across chunks is still recognised.
   let buffer = "";
   let inTag = false;
+  let activeOpen = `<${tag}>`;
+  let activeClosePattern = new RegExp(`</\\s*${escapeRegExp(tag)}\\s*>`);
+  let activeIsExact = true;
   let index = 0;
   let emitted = 0;
   let plainText = "";
+  let nonceMismatches = 0;
 
   const appendText = (events, text) => {
     if (!text) return;
@@ -482,6 +508,10 @@ export function createToolCallParser({
     get toolCalls() {
       return emitted;
     },
+    /** How many calls were recovered through the same-prefix fallback. */
+    get nonceMismatches() {
+      return nonceMismatches;
+    },
     /**
      * Feed the next chunk of model output.
      * @param text - the chunk.
@@ -493,24 +523,58 @@ export function createToolCallParser({
       const events = [];
       for (;;) {
         if (!inTag) {
-          const start = buffer.indexOf(open);
+          const start = buffer.indexOf(marker);
           if (start === -1) {
-            const keep = partialMarker(buffer, open);
+            const keep = partialMarker(buffer, marker);
             const head = keep ? buffer.slice(0, buffer.length - keep) : buffer;
             appendText(events, head);
             buffer = keep ? buffer.slice(buffer.length - keep) : "";
             return events;
           }
           if (start > 0) appendText(events, buffer.slice(0, start));
-          buffer = buffer.slice(start + open.length);
+          // A prefix scan still has to wait for the closing bracket of the
+          // tag name. A tag is short, so a long fragment without `>` is
+          // ordinary text and must not be buffered forever.
+          let candidate;
+          if (prefixScan) {
+            const rest = buffer.slice(start + marker.length);
+            const close = rest.indexOf(">");
+            if (close === -1) {
+              if (rest.length < tagPrefix.length + 32) {
+                buffer = buffer.slice(start);
+                return events;
+              }
+              appendText(events, marker);
+              buffer = rest;
+              continue;
+            }
+            candidate = buffer.slice(start, start + marker.length + close + 1);
+          } else {
+            candidate = marker;
+          }
+          const found = tagPattern.exec(candidate)?.[1] ?? "";
+          const accepted = Boolean(found)
+            && (found === tag || (prefixScan && !blocked.has(found)));
+          if (!accepted) {
+            // A blocked valid tag is skipped in full; a malformed fragment
+            // only advances past the prefix so a real tag after it is kept.
+            const skip = found ? candidate : marker;
+            appendText(events, skip);
+            buffer = buffer.slice(start + skip.length);
+            continue;
+          }
+          activeOpen = `<${found}>`;
+          activeClosePattern = new RegExp(`</\\s*${escapeRegExp(found)}\\s*>`);
+          activeIsExact = found === tag;
           inTag = true;
+          buffer = buffer.slice(start + candidate.length);
           continue;
         }
-        const match = closePattern.exec(buffer);
+        const match = activeClosePattern.exec(buffer);
         if (!match) {
           // The tag is still open; keep everything until it closes.
           if (buffer.length > 1_048_576) {
-            appendText(events, `${open}${buffer}`);
+            appendText(events, `${activeOpen}${buffer}`);
             buffer = "";
             inTag = false;
           }
@@ -522,9 +586,10 @@ export function createToolCallParser({
         inTag = false;
         const calls = parsePayload(raw);
         if (calls.length) {
+          if (!activeIsExact) nonceMismatches += calls.length;
           emitCalls(calls, events);
         } else {
-          appendText(events, `${open}${raw}${closing}`);
+          appendText(events, `${activeOpen}${raw}${closing}`);
         }
       }
     },
@@ -541,10 +606,11 @@ export function createToolCallParser({
       if (wasInTag) {
         const calls = parsePayload(rest);
         if (calls.length) {
+          if (!activeIsExact) nonceMismatches += calls.length;
           emitCalls(calls, events);
           return events;
         }
-        rest = `${open}${rest}`;
+        rest = `${activeOpen}${rest}`;
       }
       if (rest) {
         const calls = fallbackCalls(plainText + rest);

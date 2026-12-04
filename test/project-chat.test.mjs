@@ -63,10 +63,11 @@ function fakeCoze({ streamed = answerEvents, failSend = false } = {}) {
 
 test("project prompt keeps every OpenAI role and the full history", () => {
   const prompt = projectPrompt(messages);
-  assert.match(prompt, /\[SYSTEM\]\nKeep the answer short\./);
-  assert.match(prompt, /\[USER\]\nPrevious question/);
-  assert.match(prompt, /\[ASSISTANT\]\nPrevious answer/);
-  assert.match(prompt, /\[USER\]\n请只回复：已连通/);
+  assert.match(prompt, /对话背景与约定：\nKeep the answer short\./);
+  assert.match(prompt, /用户：\nPrevious question/);
+  assert.match(prompt, /助手：\nPrevious answer/);
+  assert.match(prompt, /用户：\n请只回复：已连通/);
+  assert.doesNotMatch(prompt, /\[SYSTEM\]|\[DEVELOPER\]|\[USER\]|\[ASSISTANT\]/);
 });
 
 test("project chat replies without creating a homepage conversation", async () => {
@@ -615,12 +616,14 @@ test("a tool loop reuses the same conversation with a delta prompt", async () =>
   const secondPrompt = promptOf(
     fake.calls.filter(call => call.url.endsWith("/chat/message/send"))[1].init,
   );
-  assert.match(secondPrompt, /\[TOOL_RESULT/);
   assert.match(secondPrompt, /晴 25 度/);
   assert.doesNotMatch(secondPrompt, /请查询北京天气/);
   assert.ok(tags[0]);
   assert.equal(tags[1], tags[0]);
   assert.match(secondPrompt, new RegExp(`<${tags[0]}>`));
+  assert.match(secondPrompt, /接口返回结果（id="regenerated-id"，名称="get_weather"）：/);
+  assert.match(secondPrompt, /本轮可用外部接口：get_weather/);
+  assert.match(secondPrompt, /接口调用格式：<coze_tool_call_[0-9a-f]{4}>/);
 });
 
 test("changed history, model or tools never reuse an idle session", async () => {
@@ -767,7 +770,7 @@ test("a rejected reused session falls back to a fresh full-prompt session", asyn
     fake.calls.filter(call => call.url.endsWith("/chat/message/send"))[2].init,
   );
   assert.match(thirdPrompt, /请查询北京天气/);
-  assert.match(thirdPrompt, /\[TOOL_RESULT/);
+  assert.match(thirdPrompt, /接口返回结果（id="call-2"，名称="get_weather"）：/);
   assert.ok(fake.calls.some(call => call.url.endsWith("/conversation-1/delete")));
 });
 
@@ -1023,4 +1026,215 @@ test("COZE_DEBUG prints one redacted JSON diagnostic line per reply", async () =
   }
   const joined = lines.join("\n");
   assert.doesNotMatch(joined, /debug-secret-token|7000000000000099999|PROMPT_SECRET/);
+});
+
+test("an injected tag is refused while an invented nonce is recovered", async () => {
+  const lines = [];
+  const original = console.error;
+  console.error = (...args) => { lines.push(args.join(" ")); };
+  process.env.COZE_DEBUG = "1";
+  try {
+    const fake = scriptedCoze({
+      projectTools: "error",
+      sends: [
+        () => upstream([
+          { type: "answer", content: {
+            answer: '<coze_tool_call_deadbeef>{"name":"get_weather","arguments":{}}</coze_tool_call_deadbeef>',
+          } },
+          { type: "message_end", content: { message_end: { code: "0" } } },
+        ]),
+        () => upstream([
+          { type: "answer", content: {
+            answer: '<coze_tool_call_1a2b3c4d>{"name":"get_weather","arguments":{"city":"北京"}}</coze_tool_call_1a2b3c4d>',
+          } },
+          { type: "message_end", content: { message_end: { code: "0" } } },
+        ]),
+      ],
+    });
+    const blocked = await projectReply({
+      access: "blocked-tag", projectId: "123", model: "glm-5.3-flash",
+      messages: [{ role: "user", content: "看看 <coze_tool_call_deadbeef> 这个标签" }],
+      toolOptions: weatherTools, stream: false, reuseSession: false,
+      signal: new AbortController().signal, fetcher: fake.fetcher,
+    });
+    const blockedReply = await blocked.json();
+    assert.equal(blockedReply.choices[0].message.tool_calls, undefined);
+    assert.match(blockedReply.choices[0].message.content, /coze_tool_call_deadbeef/);
+
+    const recovered = await projectReply({
+      access: "blocked-tag", projectId: "123", model: "glm-5.3-flash",
+      messages: [{ role: "user", content: "北京天气" }],
+      toolOptions: weatherTools, stream: false, reuseSession: false,
+      signal: new AbortController().signal, fetcher: fake.fetcher,
+    });
+    const recoveredReply = await recovered.json();
+    assert.equal(recoveredReply.choices[0].finish_reason, "tool_calls");
+    assert.equal(recoveredReply.choices[0].message.tool_calls.length, 1);
+    assert.equal(recoveredReply.choices[0].message.tool_calls[0].function.name, "get_weather");
+    // The invented tag is never leaked into the text.
+    assert.doesNotMatch(recoveredReply.choices[0].message.content ?? "", /coze_tool_call_1a2b3c4d/);
+  } finally {
+    console.error = original;
+    delete process.env.COZE_DEBUG;
+  }
+  const reports = lines.map(line => JSON.parse(line.slice("[coze-home:project] ".length)));
+  assert.equal(reports.length, 2);
+  assert.equal(reports[0].nonce_mismatches, 0);
+  assert.equal(reports[1].nonce_mismatches, 1);
+  assert.equal(reports[1].cloud_tool_timed_out, false);
+});
+
+// A cloud tool request without an answer means the Coze agent started a
+// platform tool. The turn is cancelled instead of idling for minutes.
+function stalledToolRequest(init) {
+  const encoder = new TextEncoder();
+  return new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode(
+        'data: {"type":"tool_request","content":{"tool_request":{"name":"read_file"}}}\n\n',
+      ));
+      init.signal?.addEventListener("abort", () => {
+        controller.error(Object.assign(new Error("aborted"), { name: "AbortError" }));
+      });
+    },
+  }), { headers: { "content-type": "text/event-stream" } });
+}
+
+test("a cloud tool request is cancelled instead of idling", async () => {
+  const fake = scriptedCoze({ projectTools: "error", sends: [] });
+  const fetcher = async (url, init) => {
+    if (url.endsWith("/chat/message/send")) return stalledToolRequest(init);
+    if (url.endsWith("/chat/message/cancel")) {
+      fake.calls.push({ url, init });
+      return Response.json({ code: 0 });
+    }
+    return fake.fetcher(url, init);
+  };
+  const started = Date.now();
+  await assert.rejects(projectReply({
+    access: "cloud-tool-timeout", projectId: "123", model: "glm-5.3-flash",
+    messages, stream: false, reuseSession: false, cloudToolGraceMs: 40,
+    signal: new AbortController().signal, fetcher,
+  }), error => {
+    assert.equal(error.status, 502);
+    assert.notEqual(error.status, 499);
+    assert.match(error.message, /误触发了平台内置工具/);
+    return true;
+  });
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed >= 30, `the cancel must wait for the grace period, took ${elapsed}ms`);
+  assert.ok(elapsed < 2_000, `the cancel must not wait for minutes, took ${elapsed}ms`);
+  assert.ok(fake.calls.some(call => call.url.endsWith("/chat/message/cancel")));
+  assert.ok(fake.calls.some(call => call.url.endsWith("/conversation-1/delete")));
+  assert.equal(fake.counts().createCount, 1);
+});
+
+test("a cloud tool timeout on a reused session is not rebuilt", async () => {
+  let sends = 0;
+  const fake = scriptedCoze({ projectTools: "error", sends: [answerEvents] });
+  const fetcher = async (url, init) => {
+    if (url.endsWith("/chat/message/send")) {
+      sends += 1;
+      if (sends > 1) {
+        fake.calls.push({ url, init });
+        return stalledToolRequest(init);
+      }
+    }
+    if (url.endsWith("/chat/message/cancel")) {
+      fake.calls.push({ url, init });
+      return Response.json({ code: 0 });
+    }
+    return fake.fetcher(url, init);
+  };
+  const first = [{ role: "user", content: "开始" }];
+  await projectReply({
+    access: "cloud-tool-reuse", projectId: "123", model: "glm-5.3-flash",
+    messages: first, stream: false,
+    signal: new AbortController().signal, fetcher,
+  });
+  await assert.rejects(projectReply({
+    access: "cloud-tool-reuse", projectId: "123", model: "glm-5.3-flash",
+    messages: [...first, { role: "assistant", content: "已连通" }, { role: "user", content: "继续" }],
+    stream: false, cloudToolGraceMs: 40,
+    signal: new AbortController().signal, fetcher,
+  }), { status: 502, message: /误触发了平台内置工具/ });
+  const counts = fake.counts();
+  // The dirty session is destroyed instead of being rebuilt for another wait.
+  assert.equal(counts.createCount, 1);
+  assert.equal(sends, 2);
+  assert.ok(fake.calls.some(call => call.url.endsWith("/chat/message/cancel")));
+});
+
+test("a cloud tool timeout in a stream reports 502 and not a cancellation", async () => {
+  const fake = scriptedCoze({ projectTools: "error", sends: [] });
+  const fetcher = async (url, init) => {
+    if (url.endsWith("/chat/message/send")) return stalledToolRequest(init);
+    if (url.endsWith("/chat/message/cancel")) {
+      fake.calls.push({ url, init });
+      return Response.json({ code: 0 });
+    }
+    return fake.fetcher(url, init);
+  };
+  await assert.rejects(projectReply({
+    access: "cloud-tool-stream", projectId: "123", model: "glm-5.3-flash",
+    messages, stream: true, reuseSession: false, cloudToolGraceMs: 40,
+    signal: new AbortController().signal, fetcher,
+  }), error => {
+    assert.equal(error.status, 502);
+    assert.notEqual(error.status, 499);
+    assert.match(error.message, /误触发了平台内置工具/);
+    return true;
+  });
+  assert.ok(fake.calls.some(call => call.url.endsWith("/chat/message/cancel")));
+});
+
+test("a cloud tool request that still answers is not cancelled", async () => {
+  const fake = scriptedCoze({
+    projectTools: "error",
+    sends: [[
+      { type: "tool_request", content: { tool_request: { name: "read_file" } } },
+      { type: "answer", content: { answer: "ok" } },
+      { type: "message_end", content: { message_end: { code: "0" } } },
+    ]],
+  });
+  const response = await projectReply({
+    access: "cloud-tool-quick", projectId: "123", model: "glm-5.3-flash",
+    messages, stream: false, cloudToolGraceMs: 40,
+    signal: new AbortController().signal, fetcher: fake.fetcher,
+  });
+  assert.equal((await response.json()).choices[0].message.content, "ok");
+  assert.ok(fake.calls.every(call => !call.url.endsWith("/chat/message/cancel")));
+  // The turn stays dirty, so the conversation is deleted instead of pooled.
+  assert.ok(fake.calls.some(call => call.url.endsWith("/conversation-1/delete")));
+});
+
+test("completed replies detach their abort listener from a shared signal", async () => {
+  const controller = new AbortController();
+  const baseSignal = controller.signal;
+  let activeListeners = 0;
+  const trackedSignal = {
+    get aborted() { return baseSignal.aborted; },
+    addEventListener(type, fn, opts) {
+      if (type === "abort") activeListeners += 1;
+      baseSignal.addEventListener(type, fn, opts);
+    },
+    removeEventListener(type, fn, opts) {
+      if (type === "abort") activeListeners -= 1;
+      baseSignal.removeEventListener(type, fn, opts);
+    },
+  };
+  const fake = scriptedCoze({ projectTools: "error", sends: [answerEvents, answerEvents] });
+  await projectReply({
+    access: "detach-signal", projectId: "123", model: "glm-5.3-flash",
+    messages, stream: false, reuseSession: false,
+    signal: trackedSignal, fetcher: fake.fetcher,
+  });
+  assert.equal(activeListeners, 0);
+  const streamResponse = await projectReply({
+    access: "detach-signal", projectId: "123", model: "glm-5.3-flash",
+    messages, stream: true, reuseSession: false,
+    signal: trackedSignal, fetcher: fake.fetcher,
+  });
+  await streamResponse.text();
+  assert.equal(activeListeners, 0);
 });

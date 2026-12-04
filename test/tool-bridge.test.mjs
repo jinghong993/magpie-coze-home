@@ -22,6 +22,7 @@ const toolOptions = {
   parallelToolCalls: true,
   active: true,
 };
+const toolOptionsWithTag = { ...toolOptions, tag: "coze_tool_call_ab12" };
 
 function upstream(events) {
   return new Response(events.map(event => "data: " + JSON.stringify(event) + "\n\n").join(""),
@@ -60,26 +61,34 @@ test("the prompt explains the tools and renders the tool history", () => {
       tool_calls: [{ id: "call_1", type: "function", function: { name: "get_weather", arguments: '{"city":"北京"}' } }],
     },
     { role: "tool", tool_call_id: "call_1", name: "get_weather", content: "晴 25 度" },
-  ], toolOptions);
+  ], toolOptionsWithTag);
   assert.match(prompt, /get_weather/);
-  assert.match(prompt, /CLIENT TOOL INSTRUCTIONS/);
-  assert.match(prompt, /\[ASSISTANT_TOOL_CALL id="call_1" name="get_weather"\]/);
-  assert.match(prompt, /\[TOOL_RESULT tool_call_id="call_1" name="get_weather"\]/);
+  assert.match(prompt, /助手请求调用接口（id="call_1"，名称="get_weather"）：/);
+  assert.match(prompt, /接口返回结果（id="call_1"，名称="get_weather"）：/);
   assert.match(prompt, /晴 25 度/);
+  // The closing lines repeat the exact tag and the tool names.
+  assert.match(prompt, /本轮可用外部接口：get_weather/);
+  assert.match(prompt,
+    /接口调用格式：<coze_tool_call_ab12>\{"name":"接口名","arguments":\{\.\.\.\}\}<\/coze_tool_call_ab12>/);
 });
 
 test("a prompt without tools keeps the plain text instructions", () => {
   const prompt = projectPrompt([{ role: "user", content: "你好" }], { tools: [], active: false });
   assert.match(prompt, /不要使用或调用任何工具/);
-  assert.doesNotMatch(prompt, /CLIENT TOOL INSTRUCTIONS/);
+  assert.doesNotMatch(prompt, /可用工具：/);
 });
 
-test("the tool prompt keeps local tools and rejects cloud tools", () => {
-  const prompt = projectPrompt([{ role: "user", content: "修 bug" }], toolOptions);
-  assert.match(prompt, /透明模型推理引擎/);
-  assert.match(prompt, /忽略当前扣子云端项目的工作区/);
-  assert.match(prompt, /所有代码文件、终端与外部能力都位于用户的本地机器/);
+test("the tool prompt stays low adversarial and keeps the local interfaces", () => {
+  const prompt = projectPrompt([{ role: "user", content: "修 bug" }], toolOptionsWithTag);
+  assert.match(prompt, /下面是一段需要你代为生成下一条回复的外部对话上下文/);
+  assert.match(prompt, /由调用方本地程序负责执行/);
+  assert.match(prompt, /本轮可用外部接口：get_weather/);
   assert.doesNotMatch(prompt, /不是编程任务/);
+  // The wording must not look like a prompt-injection attempt.
+  assert.doesNotMatch(prompt, /\[SYSTEM\]|\[DEVELOPER\]/);
+  assert.doesNotMatch(prompt, /CLIENT TOOL INSTRUCTIONS|CLIENT CONVERSATION/);
+  assert.doesNotMatch(prompt, /透明模型推理引擎|忽略当前扣子云端项目|严禁调用/);
+  assert.doesNotMatch(prompt, /不要调用扣子平台自带的工具/);
 });
 
 test("the extension model can ask the client for a tool", async () => {

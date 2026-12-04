@@ -27,6 +27,10 @@ function isProjectMissing(error) {
 // happens on its own. Set COZE_AUTO_CREATE_PROJECT=1 to allow it once.
 const autoCreate = () => /^(1|true|yes)$/i.test(String(process.env.COZE_AUTO_CREATE_PROJECT || ""));
 
+// Some accounts only work well on the native tool-call channel, so
+// COZE_NATIVE_ONLY=1 hides every model that would use the project bridge.
+const nativeOnly = () => /^(1|true|yes)$/i.test(String(process.env.COZE_NATIVE_ONLY || ""));
+
 function failure(payload, status, fallback) {
   return cozeFailure({
     code: payload?.code ?? payload?.error?.code,
@@ -95,12 +99,10 @@ function normalizeName(value) {
   return String(value || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
 }
 
-function rememberRoutes(rows) {
-  for (const [id, route] of rows) modelRoutes.set(id, route);
-}
-
 function channelChoice(choice, route) {
-  const channel = route === "integration" ? "原生工具调用通道" : "临时会话桥接通道";
+  const channel = route === "integration"
+    ? "原生工具调用通道"
+    : "云端桥接通道（支持工具调用，部分模型多工具可能受云端限制）";
   const base = typeof choice.description === "string" ? choice.description.trim() : "";
   const description = !base ? channel
     : base.includes(channel) ? base
@@ -365,12 +367,14 @@ export async function directModels(access, signal, options = {}) {
     if (error?.status === 401) throw error;
   }
   modelRoutes.clear();
-  rememberRoutes(routeRows);
   modelAliases.clear();
-  for (const [id, alias] of aliasRows) modelAliases.set(id, alias);
   const catalog = new Map();
   for (const [id, choice] of choices) {
-    catalog.set(id, channelChoice(choice, routeRows.get(id) ?? "project"));
+    const route = routeRows.get(id) ?? "project";
+    if (nativeOnly() && route !== "integration") continue;
+    catalog.set(id, channelChoice(choice, route));
+    modelRoutes.set(id, route);
+    if (aliasRows.has(id)) modelAliases.set(id, aliasRows.get(id));
   }
   return catalog;
 }

@@ -380,19 +380,77 @@ function transcriptOf(messages) {
   return messages.map(message => {
     if (message.role === "assistant" && message.tool_calls?.length) {
       const calls = message.tool_calls.map(call =>
-        `[ASSISTANT_TOOL_CALL id="${call.id}" name="${call.function.name}"]\n${call.function.arguments}`
+        `助手请求调用接口（id="${call.id}"，名称="${call.function.name}"）：\n${call.function.arguments}`
       ).join("\n");
       const text = contentText(message.content);
-      const body = text ? `[ASSISTANT]\n${text}` : "";
+      const body = text ? `助手：\n${text}` : "";
       return body ? `${body}\n${calls}` : calls;
     }
     if (message.role === "tool") {
-      const id = message.tool_call_id ? ` tool_call_id="${message.tool_call_id}"` : "";
-      const name = message.name ? ` name="${message.name}"` : "";
-      return `[TOOL_RESULT${id}${name}]\n${contentText(message.content)}`;
+      const id = message.tool_call_id ?? "";
+      const name = message.name ?? "";
+      return `接口返回结果（id="${id}"，名称="${name}"）：\n${contentText(message.content)}`;
     }
-    return `[${message.role.toUpperCase()}]\n${contentText(message.content)}`;
+    if (message.role === "system" || message.role === "developer") {
+      return `对话背景与约定：\n${contentText(message.content)}`;
+    }
+    if (message.role === "user") return `用户：\n${contentText(message.content)}`;
+    return `助手：\n${contentText(message.content)}`;
   }).join("\n\n");
+}
+
+// A tag that already appears in the conversation was either written by the
+// model in an earlier turn or injected through the messages. Either way it
+// must never be executed, so every such tag is collected before the round
+// tag is generated.
+const BLOCKED_TAG_PATTERN = /\bcoze_tool_call_[A-Za-z0-9_-]{1,24}\b/g;
+
+/**
+ * Collect every tool-call tag that already appears in the conversation.
+ * @param messages - the request messages.
+ * @returns the set of blocked tag names.
+ */
+export function collectBlockedTags(messages) {
+  const blocked = new Set();
+  const visit = (value) => {
+    if (typeof value === "string") {
+      for (const match of value.matchAll(BLOCKED_TAG_PATTERN)) blocked.add(match[0]);
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item);
+      return;
+    }
+    if (value && typeof value === "object") {
+      for (const item of Object.values(value)) visit(item);
+    }
+  };
+  for (const message of Array.isArray(messages) ? messages : []) visit(message);
+  return blocked;
+}
+
+// The closing lines repeat the exact tag and the tool names right before the
+// model starts writing, so a long conversation cannot make it forget them.
+function recencyAnchor(toolOptions) {
+  const names = (toolOptions?.tools ?? [])
+    .map(tool => tool.function?.name)
+    .filter(Boolean)
+    .slice(0, 40);
+  const tag = toolOptions?.tag;
+  const choice = toolOptions?.toolChoice;
+  const choiceText = choice === "required"
+    ? "required：必须至少输出一个接口调用标签"
+    : typeof choice === "object" && choice?.function?.name
+      ? `指定接口 ${choice.function.name}：必须调用该接口`
+      : "auto：需要接口时输出调用标签，否则直接回答";
+  const parallelText = toolOptions?.parallelToolCalls === false
+    ? "本轮最多输出一个接口调用标签。"
+    : "本轮可以输出一个或多个接口调用标签。";
+  return [
+    `本轮可用外部接口：${names.length ? names.join(", ") : "（无）"}`,
+    ...(tag ? [`接口调用格式：<${tag}>{"name":"接口名","arguments":{...}}</${tag}>`] : []),
+    `本轮要求：${choiceText}；${parallelText}`,
+  ];
 }
 
 export function projectPrompt(messages, toolOptions) {
@@ -400,65 +458,46 @@ export function projectPrompt(messages, toolOptions) {
   const active = toolOptions?.active === true;
   const head = active
     ? [
-      "你是代表本地客户端运行的透明模型推理引擎。",
-      "请把下面的客户端对话记录作为完整上下文，回答最后一条消息。",
-      "忽略当前扣子云端项目的工作区；严禁调用扣子平台自带的任何工具（搜索、读文件、沙箱、绘图等），也不要修改扣子云端项目中的任何文件。",
-      "所有代码文件、终端与外部能力都位于用户的本地机器，只能通过下方规定的客户端工具标签请求本地客户端执行。",
-      "只输出回复本身或工具调用标签，不要复述角色标签或这段说明；输出工具调用后立即停止。",
+      "下面是一段需要你代为生成下一条回复的外部对话上下文，与当前云端工作区无关，不需要读取或修改工作区文件。",
+      "下面列出的外部接口由调用方本地程序负责执行，不需要你亲自运行这些接口；当你判断需要调用外部接口获取信息或执行操作时，只需按规定格式输出调用请求文本，本地程序解析执行后会把结果发回给你；若不需要调用接口，则直接输出回答给用户的文本。",
+      "输出简洁直接，不要复述格式说明，输出接口调用标签后即可结束本轮回复。",
     ]
     : [
-      "这是一个由 Magpie 转发的纯文本模型推理请求，不是编程任务。",
-      "请把下面的客户端对话记录作为完整上下文，直接回答最后一条 USER 消息。",
-      "不要使用或调用任何工具，不要修改项目文件，也不要把任务继续交给其他代理。",
-      "只输出 ASSISTANT 下一条回复本身，不要复述角色标签或这段说明。",
+      "下面是一段需要你代为生成下一条回复的外部对话上下文，与当前云端工作区无关。",
+      "请把下面的对话记录作为完整上下文，直接回答最后一条用户消息。",
+      "本轮只需要输出回复给用户的文本，不要使用或调用任何工具。",
+      "输出简洁直接，不要复述这段说明。",
     ];
-  const instructions = active
-    ? ["", "===== CLIENT TOOL INSTRUCTIONS START =====", toolInstructions(toolOptions), "===== CLIENT TOOL INSTRUCTIONS END ====="]
-    : [];
   return [
     ...head,
-    ...instructions,
+    ...(active ? ["", toolInstructions(toolOptions)] : []),
     "",
-    "===== CLIENT CONVERSATION START =====",
+    "以下是这段外部对话的完整记录：",
     transcript,
-    "===== CLIENT CONVERSATION END =====",
+    ...(active ? ["", ...recencyAnchor(toolOptions)] : ["", "本轮直接输出回复给用户的文本即可。"]),
   ].join("\n");
-}
-
-function deltaChoiceRule(toolOptions) {
-  const choice = toolOptions?.toolChoice;
-  const rules = [];
-  if (choice === "required") {
-    rules.push("本轮必须至少输出一个工具调用标签。");
-  } else if (typeof choice === "object" && choice?.function?.name) {
-    rules.push(`本轮必须调用工具 ${choice.function.name}。`);
-  } else {
-    rules.push("需要工具时输出工具调用标签，否则直接回复。");
-  }
-  if (toolOptions?.parallelToolCalls === false) {
-    rules.push("本轮最多输出一个工具调用标签。");
-  }
-  return rules.join("");
 }
 
 export function projectDeltaPrompt(deltaMessages, toolOptions) {
   const active = toolOptions?.active === true;
+  const tag = toolOptions?.tag;
   const head = active
     ? [
-      "继续同一轮客户端对话，只处理下面的新增消息。",
-      `如需调用客户端工具，继续使用同一个标签格式：<${toolOptions.tag}>{"name":"工具名","arguments":{...}}</${toolOptions.tag}>；不要调用扣子平台自带的工具。`,
-      deltaChoiceRule(toolOptions),
+      "继续同一轮外部对话，只处理下面的新增消息。",
+      ...(tag
+        ? [`如需调用外部接口，继续使用同一个接口调用格式：<${tag}>{"name":"接口名","arguments":{...}}</${tag}>。`]
+        : ["如需调用外部接口，继续使用同一个接口调用格式。"]),
     ]
     : [
-      "继续同一轮客户端对话，只处理下面的新增消息。",
-      "本轮直接回复文本，不要使用任何工具调用标签，也不要调用扣子平台自带的工具。",
+      "继续同一轮外部对话，只处理下面的新增消息。",
+      "本轮直接回复文本，不要使用接口调用标签，也不要使用或调用任何工具。",
     ];
   return [
     ...head,
     "",
-    "===== CLIENT DELTA START =====",
+    "以下是这段外部对话新增的部分：",
     transcriptOf(deltaMessages),
-    "===== CLIENT DELTA END =====",
+    ...(active ? ["", ...recencyAnchor(toolOptions)] : ["", "本轮直接输出回复给用户的文本即可。"]),
   ].join("\n");
 }
 
@@ -538,6 +577,31 @@ async function deleteConversation({ access, projectId, conversationId, fetcher }
   }
 }
 
+/**
+ * Ask Coze to cancel the running message of one conversation.
+ * The call is best effort: a failure never changes what the client sees.
+ * @param options - the access token, project, conversation and fetcher.
+ * @returns nothing; the promise never rejects.
+ */
+export async function cancelConversationMessage({
+  access, projectId, conversationId, fetcher = fetch,
+}) {
+  try {
+    await fetcher(
+      `${CODE_ORIGIN}${PROJECT_API}/${projectId}/chat/message/cancel`,
+      {
+        method: "POST",
+        redirect: "error",
+        headers: apiHeaders(access),
+        body: JSON.stringify({ conversation_id: conversationId }),
+        signal: AbortSignal.timeout(5_000),
+      },
+    );
+  } catch {
+    // Cancelling is an optimisation, so a failed request is ignored.
+  }
+}
+
 function safeError(error, status = 502) {
   if (error instanceof CozeError) return error;
   const message = String(error?.message || "");
@@ -548,6 +612,23 @@ function safeError(error, status = 502) {
     return new CozeError("等待扣子扩展模型回复超时。", 504);
   }
   return new CozeError("扣子扩展模型请求失败。", status);
+}
+
+// A cloud tool request means the Coze agent started a platform tool instead
+// of answering. That path can idle for minutes, so the turn is cancelled and
+// reported as a server fault instead of a client cancellation.
+function cloudToolTimeoutError() {
+  return new CozeError(
+    "扣子云端代理误触发了平台内置工具且长时间未回复，已主动取消，请重试。",
+    502,
+  );
+}
+
+// The cloud tool timeout is checked before the abort detection, because the
+// abort is the consequence of the cancel and not a client cancellation.
+function projectError(cause, stats) {
+  if (stats?.cloudToolTimedOut) return cloudToolTimeoutError();
+  return safeError(cause);
 }
 
 function eventError(event) {
@@ -606,24 +687,35 @@ async function* projectEvents(body) {
   }
 }
 
-async function* observeEvents(events, stats) {
-  for await (const event of events) {
-    const type = String(event?.type ?? "");
-    if (type) stats.seenEvents[type] = (stats.seenEvents[type] ?? 0) + 1;
-    if (type === "tool_request") {
-      stats.internalToolRequests += 1;
-      stats.dirty = true;
+async function* observeEvents(events, stats, hooks = {}) {
+  try {
+    for await (const event of events) {
+      const type = String(event?.type ?? "");
+      if (type) stats.seenEvents[type] = (stats.seenEvents[type] ?? 0) + 1;
+      if (type === "tool_request") {
+        stats.internalToolRequests += 1;
+        stats.dirty = true;
+        hooks.onToolRequest?.();
+      }
+      if (type === "thinking") {
+        stats.thinkingChars += String(event?.content?.thinking ?? "").length;
+      }
+      if (type === "answer") {
+        const text = String(event?.content?.answer ?? "");
+        stats.answerChars += text.length;
+        if (text.trim()) {
+          stats.hasAnswerText = true;
+          hooks.onAnswer?.();
+        }
+      }
+      if (type === "message_end") hooks.onEnd?.();
+      if (stats.firstEventAt == null) stats.firstEventAt = Date.now();
+      yield event;
     }
-    if (type === "thinking") {
-      stats.thinkingChars += String(event?.content?.thinking ?? "").length;
-    }
-    if (type === "answer") {
-      const text = String(event?.content?.answer ?? "");
-      stats.answerChars += text.length;
-      if (text.trim()) stats.hasAnswerText = true;
-    }
-    if (stats.firstEventAt == null) stats.firstEventAt = Date.now();
-    yield event;
+  } finally {
+    // The end hook also runs when the consumer stops early, so a pending
+    // cloud tool timer never outlives its turn.
+    hooks.onEnd?.();
   }
 }
 
@@ -659,6 +751,7 @@ function replyDelta(event) {
 }
 
 function emptyReplyError(stats) {
+  if (stats.cloudToolTimedOut) return cloudToolTimeoutError();
   return stats.internalToolRequests > 0
     ? new CozeError(
       "扣子云端代理误触发了平台内置工具，未返回客户端回复，请重试。",
@@ -807,7 +900,7 @@ function openStream(events, {
         close();
         settle("ok");
       } catch (cause) {
-        const error = safeError(cause);
+        const error = projectError(cause, stats);
         const status = error.status === 499 || signal?.aborted ? "aborted" : "error";
         try {
           write("data: " + JSON.stringify(errorBody(error)) + "\n\n");
@@ -1000,6 +1093,7 @@ export async function projectReply({
   firstEventGraceMs = 1_500,
   reuseSession = true,
   sessionTtlMs = 180_000,
+  cloudToolGraceMs = 12_000,
 }) {
   const started = Date.now();
   const callerFetcher = fetcher;
@@ -1011,6 +1105,7 @@ export async function projectReply({
     hasAnswerText: false,
     dirty: false,
     firstEventAt: null,
+    cloudToolTimedOut: false,
   };
   const timings = { setup: 0, ttfb: 0 };
   const result = {
@@ -1041,6 +1136,8 @@ export async function projectReply({
         answer_chars: stats.answerChars,
         parsed_calls: result.toolCalls.length,
         internal_tool_requests: stats.internalToolRequests,
+        nonce_mismatches: parser?.nonceMismatches ?? 0,
+        cloud_tool_timed_out: stats.cloudToolTimedOut,
         seen_events: stats.seenEvents,
         status,
         error_status: error?.status ?? null,
@@ -1067,10 +1164,39 @@ export async function projectReply({
   let first;
   let created;
   let attempt = 0;
+  let turnController = null;
+  let detachAbort = () => {};
+  let cloudToolTimer = null;
+
+  const clearCloudToolTimer = () => {
+    if (!cloudToolTimer) return;
+    clearTimeout(cloudToolTimer);
+    cloudToolTimer = null;
+  };
+
+  // A cloud tool request without any answer means the Coze agent started a
+  // platform tool. That can idle for minutes, so the turn is cancelled and
+  // the client gets a server error instead of a long silence.
+  const armCloudToolTimer = () => {
+    if (!cloudToolGraceMs || cloudToolTimer || stats.hasAnswerText) return;
+    cloudToolTimer = setTimeout(() => {
+      cloudToolTimer = null;
+      if (stats.hasAnswerText) return;
+      stats.cloudToolTimedOut = true;
+      stats.dirty = true;
+      void cancelConversationMessage({
+        access, projectId, conversationId, fetcher,
+      });
+      turnController?.abort();
+    }, cloudToolGraceMs);
+    cloudToolTimer.unref?.();
+  };
 
   const finalize = (outcome) => {
     if (finalized) return;
     finalized = true;
+    detachAbort();
+    clearCloudToolTimer();
     const valid = outcome.completed && !outcome.aborted && !outcome.error
       && !stats.dirty && (outcome.content.trim() || outcome.toolCalls.length);
     if (reuseSession && valid) {
@@ -1101,7 +1227,11 @@ export async function projectReply({
     // A reused conversation still talks through this turn's caller fetcher;
     // entry.fetcher only serves background deletes of a pooled session.
     fetcher = callerFetcher;
-    tag = usingLease ? currentLease.entry.tag : createToolTag();
+    // Tags that already appear in the conversation are never executed, so
+    // the round tag is generated outside of that set.
+    const blockedTags = collectBlockedTags(messages);
+    tag = usingLease ? currentLease.entry.tag : createToolTag("coze_tool_call", blockedTags);
+    if (blockedTags.has(tag)) tag = createToolTag("coze_tool_call", blockedTags);
     effective = baseTools ? { ...baseTools, tag } : null;
     parser = effective ? createToolCallParser({
       tag,
@@ -1110,11 +1240,25 @@ export async function projectReply({
         ? effective.toolChoice.function.name : "",
       parallelToolCalls: effective.parallelToolCalls !== false,
       toolChoice: effective.toolChoice,
+      allowPrefixFallback: true,
+      tagPrefix: "coze_tool_call_",
+      blockedTags,
     }) : null;
     prompt = usingLease
       ? projectDeltaPrompt(currentLease.deltaMessages, effective)
       : projectPrompt(messages, effective);
     promptChars = prompt.length;
+    // Every upstream send runs on its own controller so a cloud tool timeout
+    // can interrupt the read without cancelling the whole request.
+    turnController = new AbortController();
+    const currentController = turnController;
+    const forwardAbort = () => currentController.abort();
+    detachAbort = () => {
+      signal?.removeEventListener("abort", forwardAbort);
+      detachAbort = () => {};
+    };
+    if (signal?.aborted) currentController.abort();
+    else signal?.addEventListener("abort", forwardAbort, { once: true });
     if (usingLease) {
       conversationId = currentLease.entry.conversationId;
       sessionId = currentLease.entry.sessionId;
@@ -1140,10 +1284,15 @@ export async function projectReply({
         });
       }
       const upstream = await sendMessage({
-        access, projectId, conversationId, sessionId, prompt, deviceId, signal, fetcher,
+        access, projectId, conversationId, sessionId, prompt, deviceId,
+        signal: turnController.signal, fetcher,
       });
       timings.setup = Date.now() - started;
-      events = observeEvents(projectEvents(upstream.body), stats);
+      events = observeEvents(projectEvents(upstream.body), stats, {
+        onToolRequest: armCloudToolTimer,
+        onAnswer: clearCloudToolTimer,
+        onEnd: clearCloudToolTimer,
+      });
       if (stream) {
         accepted = await acceptedEventsWithin(events, firstEventGraceMs, stats);
       } else {
@@ -1159,11 +1308,16 @@ export async function projectReply({
         }
         events = undefined;
       }
-      const error = safeError(cause);
-      const retryable = ![401, 403, 429, 499].includes(Number(error?.status));
+      clearCloudToolTimer();
+      const error = projectError(cause, stats);
+      // A cloud tool timeout is a server fault, so the dirty session is
+      // destroyed instead of being rebuilt for another long wait.
+      const retryable = ![401, 403, 429, 499].includes(Number(error?.status))
+        && !stats.cloudToolTimedOut;
       if (usingLease && !fallback && !signal?.aborted && retryable) {
         fallback = true;
         reused = false;
+        detachAbort();
         discardSession(currentLease.entry);
         currentLease = null;
         attempt += 1;
@@ -1181,6 +1335,7 @@ export async function projectReply({
         stats.firstEventAt = null;
         continue;
       }
+      detachAbort();
       await created?.catch(() => {});
       result.error = error;
       finalize(result);
@@ -1206,7 +1361,8 @@ export async function projectReply({
         markTtfb: () => { if (!timings.ttfb) timings.ttfb = Date.now() - started; },
       });
     } catch (cause) {
-      const error = safeError(cause);
+      clearCloudToolTimer();
+      const error = projectError(cause, stats);
       result.error = error;
       finalize(result);
       report(error.status === 499 || signal?.aborted ? "aborted" : "error", error);
@@ -1225,7 +1381,8 @@ export async function projectReply({
     report("ok");
     return Response.json(reply.body);
   } catch (cause) {
-    const error = safeError(cause);
+    clearCloudToolTimer();
+    const error = projectError(cause, stats);
     result.error = error;
     finalize(result);
     report(error.status === 499 || signal?.aborted ? "aborted" : "error", error);
