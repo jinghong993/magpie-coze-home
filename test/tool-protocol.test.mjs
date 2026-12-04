@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  createToolCallParser, createToolTag, normalizeTools, toolInstructions,
+  compactSchema, createToolCallParser, createToolTag, describeTool, formatCompactType,
+  normalizeTools, repairJson, toolInstructions,
 } from "../src/tool-protocol.mjs";
 
 const weather = {
@@ -178,4 +179,214 @@ test("flush returns the remaining text and an unclosed tag", () => {
   const text = events.map(event => event.text).join("");
   assert.match(text, /前缀/);
   assert.match(text, /get_weath/);
+});
+
+test("complex multiline arguments are repaired and keep quotes and backslashes", () => {
+  const tag = "coze_tool_call_abcd";
+  const parser = createToolCallParser({
+    tag,
+    allowedNames: ["write_file"],
+    parallelToolCalls: true,
+    makeId: () => "call_fixed",
+  });
+  const newline = String.fromCharCode(10);
+  const raw = `<${tag}>{"name":"write_file","arguments":{"path":"a.txt","content":"line1${newline}`
+    + 'line2 \\"quoted\\" C:\\\\temp\\\\x",},}</' + `${tag}>`;
+  const events = [...parser.push(raw)];
+  const calls = events.filter(event => event.type === "tool_call");
+  assert.equal(calls.length, 1);
+  const args = JSON.parse(calls[0].call.function.arguments);
+  assert.equal(args.path, "a.txt");
+  assert.equal(args.content, `line1${newline}line2 "quoted" C:\\temp\\x`);
+});
+
+test("repairJson only touches string literals and trailing commas", () => {
+  const newline = String.fromCharCode(10);
+  assert.equal(repairJson(`{"a":"x${newline}y",}`), '{"a":"x\\ny"}');
+  assert.equal(repairJson('{"a":"keep \\"quoted\\" and \\\\slash"}'),
+    '{"a":"keep \\"quoted\\" and \\\\slash"}');
+  assert.equal(repairJson('{"a":1,}'), '{"a":1}');
+});
+
+test("describeTool renders a compact TypeScript signature", () => {
+  const tool = {
+    type: "function",
+    function: {
+      name: "big",
+      description: "第一行\n\n第二行  第三行",
+      parameters: {
+        $schema: "http://json-schema.org/draft-07/schema#",
+        type: "object",
+        additionalProperties: true,
+        properties: {
+          query: { type: "string", description: "x".repeat(300) },
+          tags: { type: "array", items: { type: "string", description: "标签" } },
+        },
+        required: ["query"],
+      },
+    },
+  };
+  const text = describeTool(tool);
+  assert.doesNotMatch(text, /\$schema|additionalProperties/);
+  assert.match(text, /^- big\(query\*: string, tags\?: string\[\]\): 第一行 第二行 第三行/);
+  assert.match(text, /query=xxx/);
+  assert.ok(!text.includes("\n"));
+  assert.ok(text.length < 300);
+  const instructions = toolInstructions({
+    tools: [tool], toolChoice: "auto", parallelToolCalls: true, tag: "t",
+  });
+  assert.match(instructions, /工具调用决策请保持简短/);
+  assert.match(instructions, /\* 表示必填/);
+  assert.match(instructions, /换行用 \\n/);
+  assert.deepEqual(compactSchema({ type: "object", additionalProperties: false }),
+    { type: "object", additionalProperties: false });
+});
+
+test("formatCompactType keeps required, enums and nested shapes", () => {
+  assert.equal(formatCompactType({ type: "string" }), "string");
+  assert.equal(formatCompactType({ type: "integer" }), "number");
+  assert.equal(formatCompactType({ enum: ["a", "b", "c"] }), '"a"|"b"|"c"');
+  assert.equal(formatCompactType({ type: "array", items: { type: "string" } }), "string[]");
+  assert.equal(
+    formatCompactType({
+      type: "object",
+      properties: { a: { type: "string" } },
+      required: ["a"],
+    }, 1),
+    "{a*: string}",
+  );
+  const nested = {
+    type: "object",
+    properties: {
+      deep: { type: "object", properties: { x: { type: "string" } } },
+    },
+  };
+  assert.equal(formatCompactType(nested, 0), "{deep?: {x?: string}}");
+  assert.equal(formatCompactType(nested, 3), "object");
+});
+
+test("30 compact tool signatures are far smaller than raw JSON schemas", () => {
+  const tools = Array.from({ length: 30 }, (_, index) => ({
+    type: "function",
+    function: {
+      name: `tool_${index}`,
+      description: `执行第 ${index} 个任务，支持多行说明\n第二行`,
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          path: {
+            type: "string",
+            description: `目标路径说明${"很长".repeat(80)}`,
+          },
+          mode: {
+            type: "string",
+            enum: ["read", "write", "append", "create", "delete", "rename", "copy", "move", "other"],
+          },
+          options: {
+            type: "object",
+            properties: {
+              retries: { type: "integer" },
+              verbose: { type: "boolean" },
+              nested: {
+                type: "object",
+                properties: {
+                  deep: { type: "object", properties: { x: { type: "string" } } },
+                },
+              },
+            },
+          },
+          items: {
+            type: "array",
+            items: { type: "object", properties: { id: { type: "number" } } },
+          },
+        },
+        required: ["path", "mode"],
+      },
+    },
+  }));
+  const compact = tools.map(describeTool).join("\n");
+  const raw = tools.map(tool => JSON.stringify(tool.function.parameters)).join("\n");
+  assert.ok(compact.length < raw.length * 0.45, `${compact.length} vs ${raw.length}`);
+  for (const tool of tools) assert.match(compact, new RegExp(tool.function.name));
+  assert.match(compact, /path\*: string/);
+  assert.match(compact, /mode\*: "read"\|"write"\|/);
+  assert.match(compact, /options\?: \{retries\?: number, verbose\?: boolean, nested\?: \{deep\?: object\}\}/);
+  assert.match(compact, /items\?: Array<\{id\?: number\}>/);
+});
+
+test("an unclosed tag is recovered by flush", () => {
+  const { tag, parser } = parserFor();
+  const events = [
+    ...parser.push(`<${tag}>{"name":"get_weather","arguments":{"city":"北京"}}`),
+    ...parser.flush(),
+  ];
+  const calls = events.filter(event => event.type === "tool_call");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].call.function.name, "get_weather");
+  assert.deepEqual(JSON.parse(calls[0].call.function.arguments), { city: "北京" });
+});
+
+test("arguments aliases and single-tag array payloads are supported", () => {
+  const { tag, parser } = parserFor();
+  const events = [...parser.push(
+    `<${tag}>[{"name":"get_weather","parameters":{"city":"北京"}},`
+    + `{"name":"get_time","args":{}}]</${tag}>`,
+  )];
+  const calls = events.filter(event => event.type === "tool_call");
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].call.function.name, "get_weather");
+  assert.equal(calls[1].call.function.name, "get_time");
+});
+
+test("closing tags tolerate whitespace", () => {
+  const { tag, parser } = parserFor();
+  const events = [...parser.push(
+    `<${tag}>{"name":"get_weather","arguments":{}}</ ${tag} >`,
+  )];
+  assert.equal(events.filter(event => event.type === "tool_call").length, 1);
+});
+
+test("repairJson escapes bare Windows backslashes but keeps valid escapes", () => {
+  const input = '{"path":"C:\\Users\\demo","text":"line\\nnext","quote":"\\""}';
+  const parsed = JSON.parse(repairJson(input));
+  assert.equal(parsed.path, "C:\\Users\\demo");
+  assert.equal(parsed.text, "line\nnext");
+  assert.equal(parsed.quote, '"');
+});
+
+test("required mode recovers <tool_call> but auto mode refuses it", () => {
+  const tag = "coze_tool_call_abcd";
+  const text = '<tool_call>{"name":"get_weather","arguments":{"city":"北京"}}</tool_call>';
+  const required = createToolCallParser({
+    tag,
+    allowedNames: ["get_weather"],
+    toolChoice: "required",
+    makeId: () => "call_fixed",
+  });
+  const calls = [...required.push(text), ...required.flush()]
+    .filter(event => event.type === "tool_call");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].call.function.name, "get_weather");
+
+  const auto = createToolCallParser({
+    tag,
+    allowedNames: ["get_weather"],
+    toolChoice: "auto",
+    makeId: () => "call_fixed",
+  });
+  const none = [...auto.push(text), ...auto.flush()]
+    .filter(event => event.type === "tool_call");
+  assert.equal(none.length, 0);
+
+  const forced = createToolCallParser({
+    tag,
+    allowedNames: ["get_weather"],
+    forcedName: "get_weather",
+    makeId: () => "call_fixed",
+  });
+  const forcedCalls = [...forced.push(
+    '<function_call>{"name":"get_weather","arguments":{}}</function_call>',
+  ), ...forced.flush()].filter(event => event.type === "tool_call");
+  assert.equal(forcedCalls.length, 1);
 });

@@ -1,6 +1,8 @@
 import { CozeError } from "./cli.mjs";
 import { inference } from "./inference.mjs";
-import { directModels, modelRoutes, resolveProject, routeOfModel } from "./models.mjs";
+import {
+  directModels, modelRoutes, resolveProject, routeOfModel, upstreamModelId,
+} from "./models.mjs";
 import { projectReply } from "./project-chat.mjs";
 import { normalizeTools } from "./tool-protocol.mjs";
 
@@ -160,5 +162,16 @@ export async function directReply({
       signal,
     });
   }
-  return invoke({ access, projectId, body: payload, signal });
+  // A merged alias keeps the client-visible ID but calls the native model that
+  // actually serves it, and asks inference to echo the client ID back.
+  return invoke({
+    access,
+    projectId,
+    body: {
+      ...payload,
+      model: upstreamModelId(body.model),
+      responseModel: body.model,
+    },
+    signal,
+  });
 }

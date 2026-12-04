@@ -205,7 +205,8 @@ export async function inference({ access, projectId, body, signal, fetcher = fet
     finish = finish || "tool_calls";
   }
   return Response.json({
-    id: "coze-direct", object: "chat.completion", created: Math.floor(Date.now() / 1000), model: body.model,
+    id: "coze-direct", object: "chat.completion", created: Math.floor(Date.now() / 1000),
+    model: body.responseModel ?? body.model,
     choices: [{ index: 0, message, finish_reason: finish || "stop" }],
     ...(usage ? { usage } : {}),
   });

@@ -7,6 +7,21 @@ export const DEFAULT_MODEL = "doubao-seed-2-1-turbo-260628";
 const projectCache = new Map();
 const scopeCache = new Map();
 export const modelRoutes = new Map();
+export const modelAliases = new Map();
+
+export function upstreamModelId(id) {
+  return modelAliases.get(id) ?? id;
+}
+
+function invalidateProjectCache(access) {
+  projectCache.delete(access);
+  scopeCache.delete(access);
+}
+
+function isProjectMissing(error) {
+  return Number(error?.status) === 404
+    || /项目不存在|project not found|invalid project/i.test(String(error?.message || ""));
+}
 
 // Creating a project can consume the account's own resources, so it never
 // happens on its own. Set COZE_AUTO_CREATE_PROJECT=1 to allow it once.
@@ -84,6 +99,15 @@ function rememberRoutes(rows) {
   for (const [id, route] of rows) modelRoutes.set(id, route);
 }
 
+function channelChoice(choice, route) {
+  const channel = route === "integration" ? "原生工具调用通道" : "临时会话桥接通道";
+  const base = typeof choice.description === "string" ? choice.description.trim() : "";
+  const description = !base ? channel
+    : base.includes(channel) ? base
+      : `${base}（${channel}）`;
+  return { ...choice, description };
+}
+
 function isCodingProject(row) {
   const type = String(row?.type ?? "").toLowerCase();
   const projectType = String(row?.project_type ?? "").toLowerCase();
@@ -124,7 +148,7 @@ export async function resolveProject(access, signal, { listProjects, cli = withC
   return id;
 }
 
-async function existingProject(access, signal, { listProjects, cli }) {
+export async function candidateProjects(access, signal, { listProjects, cli = withCli } = {}) {
   const list = listProjects
     ? await listProjects(access, signal)
     : await cli(access, run => run([
@@ -140,11 +164,17 @@ async function existingProject(access, signal, { listProjects, cli }) {
   // neither exposes the Coze Coding model route used by this provider. Only a
   // row that does not declare its type at all may serve as the fallback,
   // because picking a known non-coding project makes Coze answer HTTP 400.
-  const coding = valid.find(isCodingProject);
-  if (coding) return String(coding.id ?? coding.project_id);
-  const untyped = valid.find(row => !row?.type && row?.project_type === undefined);
-  if (untyped) return String(untyped.id ?? untyped.project_id);
-  return "";
+  const coding = valid.filter(isCodingProject)
+    .map(row => String(row.id ?? row.project_id));
+  if (coding.length) return coding;
+  return valid
+    .filter(row => !row?.type && row?.project_type === undefined)
+    .map(row => String(row.id ?? row.project_id));
+}
+
+async function existingProject(access, signal, options) {
+  const [first] = await candidateProjects(access, signal, options);
+  return first ?? "";
 }
 
 async function createdProject(access, signal, { cli }) {
@@ -183,9 +213,15 @@ export async function resolveProjectScope(
     },
   );
   const payload = await readJson(response);
-  if (!response.ok) throw failure(payload, response.status, "读取扣子项目信息失败。");
+  if (!response.ok) {
+    const error = failure(payload, response.status, "读取扣子项目信息失败。");
+    if (isProjectMissing(error)) invalidateProjectCache(access);
+    throw error;
+  }
   if (!payload || Number(payload.code) !== 0) {
-    throw failure(payload, 502, "扣子没有返回可识别的项目信息。");
+    const error = failure(payload, 502, "扣子没有返回可识别的项目信息。");
+    if (isProjectMissing(error)) invalidateProjectCache(access);
+    throw error;
   }
   const root = payload.data ?? payload.Data;
   const info = root?.project_info ?? root;
@@ -238,44 +274,105 @@ export async function readProjectModels({
   );
 }
 
+// Resolve the authorization project for one catalog read. An explicit option
+// or COZE_PROJECT_ID is honored as-is; otherwise a stale cached project that
+// upstream reports as missing is dropped and the next coding project is tried.
+async function directScope(access, signal, options) {
+  if (options.projectId) {
+    const projectId = String(options.projectId);
+    return { projectId, scope: await resolveProjectScope(access, projectId, signal, options) };
+  }
+  const configured = String(process.env.COZE_PROJECT_ID || "").trim();
+  if (configured) {
+    return { projectId: configured, scope: await resolveProjectScope(access, configured, signal, options) };
+  }
+  const projectId = await resolveProject(access, signal, options);
+  try {
+    return { projectId, scope: await resolveProjectScope(access, projectId, signal, options) };
+  } catch (error) {
+    if (!isProjectMissing(error)) throw error;
+    invalidateProjectCache(access);
+    const candidates = await candidateProjects(access, signal, options);
+    for (const id of candidates) {
+      if (id === projectId) continue;
+      try {
+        const scope = await resolveProjectScope(access, id, signal, options);
+        projectCache.set(access, { value: id, expires: Date.now() + 5 * 60_000 });
+        if (projectCache.size > 16) projectCache.delete(projectCache.keys().next().value);
+        return { projectId: id, scope };
+      } catch (next) {
+        if (!isProjectMissing(next)) throw next;
+        invalidateProjectCache(access);
+      }
+    }
+    throw error;
+  }
+}
+
 export async function directModels(access, signal, options = {}) {
-  const projectId = options.projectId ?? await resolveProject(access, signal, options);
-  const scope = await resolveProjectScope(access, projectId, signal, options);
+  const { projectId, scope } = await directScope(access, signal, options);
   const projectRows = await readProjectModels({
     access, signal, fetcher: options.fetcher, ...scope,
   });
   const choices = new Map();
   const routeRows = new Map();
+  const byName = new Map();
+  const aliasRows = new Map();
   for (const row of projectRows) {
     const choice = modelChoice(row, "project");
     if (!choice.id) continue;
     choices.set(choice.id, { ...choice, providerID: MODEL });
     routeRows.set(choice.id, "project");
+    byName.set(normalizeName(choice.name), choice.id);
   }
 
-  // Keep the older Integration models as low-overhead direct chat routes. They
-  // are merged by visible name so the current Doubao 2.1 family is not listed
-  // twice; the other older Doubao models remain available when offered.
+  // Integration is the native `tool_calls` channel, so it wins over the slower
+  // project bridge even when both catalogs advertise the same visible model.
+  // A same-ID row upgrades in place; a same-name row keeps the project ID the
+  // client already knows and records the real upstream ID as an alias.
   try {
     const integrationRows = await readInferenceModels({
       access, projectId, signal, fetcher: options.fetcher,
     });
-    const visible = new Set([...choices.values()].map(choice => normalizeName(choice.name)));
     for (const row of integrationRows) {
       if (!row?.model_id || row.is_offline) continue;
       const choice = modelChoice(row, "integration");
+      if (!choice.id) continue;
       const key = normalizeName(choice.name);
-      if (!choice.id || visible.has(key)) continue;
-      visible.add(key);
-      choices.set(choice.id, { ...choice, providerID: MODEL });
-      routeRows.set(choice.id, "integration");
+      if (choices.has(choice.id)) {
+        const prior = choices.get(choice.id);
+        choices.set(choice.id, {
+          ...prior, ...choice, id: prior.id, name: prior.name, providerID: MODEL,
+        });
+        routeRows.set(choice.id, "integration");
+      } else if (byName.has(key)) {
+        const targetId = byName.get(key);
+        const prior = choices.get(targetId);
+        if (prior) {
+          choices.set(targetId, {
+            ...prior, ...choice, id: prior.id, name: prior.name, providerID: MODEL,
+          });
+          routeRows.set(targetId, "integration");
+          aliasRows.set(targetId, choice.id);
+        }
+      } else {
+        choices.set(choice.id, { ...choice, providerID: MODEL });
+        routeRows.set(choice.id, "integration");
+        byName.set(key, choice.id);
+      }
     }
   } catch (error) {
     if (error?.status === 401) throw error;
   }
   modelRoutes.clear();
   rememberRoutes(routeRows);
-  return choices;
+  modelAliases.clear();
+  for (const [id, alias] of aliasRows) modelAliases.set(id, alias);
+  const catalog = new Map();
+  for (const [id, choice] of choices) {
+    catalog.set(id, channelChoice(choice, routeRows.get(id) ?? "project"));
+  }
+  return catalog;
 }
 
 export function routeOfModel(id) {

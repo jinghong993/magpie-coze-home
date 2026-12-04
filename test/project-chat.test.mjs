@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
-import test from "node:test";
-import { projectPrompt, projectReply } from "../src/project-chat.mjs";
+import test, { afterEach } from "node:test";
+import {
+  clearProjectSessions, projectPrompt, projectReply,
+} from "../src/project-chat.mjs";
+
+afterEach(async () => {
+  await clearProjectSessions();
+});
 
 const messages = [
   { role: "system", content: "Keep the answer short." },
@@ -71,6 +77,7 @@ test("project chat replies without creating a homepage conversation", async () =
     model: "glm-5.3-flash",
     messages,
     stream: false,
+    reuseSession: false,
     signal: new AbortController().signal,
     fetcher: fake.fetcher,
   });
@@ -99,6 +106,7 @@ test("project chat translates streaming events and cleans up after the stream", 
     model: "glm-5.3-flash",
     messages,
     stream: true,
+    reuseSession: false,
     signal: new AbortController().signal,
     fetcher: fake.fetcher,
   });
@@ -266,4 +274,753 @@ test("aborting a stream reports cancellation and cleans up", async () => {
   assert.match(body, /已取消/);
   assert.ok(fake.calls.some(call => call.url.endsWith("/conversation-1/delete")));
   sendStream?.close();
+});
+
+function delayedUpstream(events, delayMs) {
+  const encoder = new TextEncoder();
+  return new Response(new ReadableStream({
+    async start(controller) {
+      await new Promise(resolve => setTimeout(resolve, delayMs));
+      for (const event of events) {
+        controller.enqueue(encoder.encode("data: " + JSON.stringify(event) + "\n\n"));
+      }
+      controller.close();
+    },
+  }), { headers: { "content-type": "text/event-stream" } });
+}
+
+function tagStream(tag, pauseMs) {
+  const encoder = new TextEncoder();
+  const send = (controller, event) =>
+    controller.enqueue(encoder.encode("data: " + JSON.stringify(event) + "\n\n"));
+  return new Response(new ReadableStream({
+    async start(controller) {
+      send(controller, { type: "message_start", content: { message_start: {} } });
+      send(controller, { type: "answer", content: {
+        answer: `<${tag}>{"name":"get_weather","arguments":{"city":"北`,
+      } });
+      await new Promise(resolve => setTimeout(resolve, pauseMs));
+      send(controller, { type: "answer", content: { answer: "京\"}}" } });
+      send(controller, { type: "answer", content: { answer: `</${tag}>` } });
+      send(controller, { type: "message_end", content: { message_end: { code: "0" } } });
+      controller.close();
+    },
+  }), { headers: { "content-type": "text/event-stream" } });
+}
+
+test("a slow first token opens the stream early with keepalives", async () => {
+  const fake = fakeCoze();
+  const slow = async (url, init) => url.endsWith("/chat/message/send")
+    ? delayedUpstream(answerEvents, 120)
+    : fake.fetcher(url, init);
+  const response = await projectReply({
+    access: "slow-first", projectId: "7000000000000000002",
+    model: "glm-5.3-flash", messages, stream: true,
+    reuseSession: false,
+    signal: new AbortController().signal, fetcher: slow,
+    firstEventGraceMs: 40, heartbeatMs: 15,
+  });
+  assert.equal(response.status, 200);
+  const body = await response.text();
+  assert.match(body, /: keepalive/);
+  assert.match(body, /"content":"已"/);
+  assert.match(body, /"finish_reason":"stop"/);
+  assert.ok(fake.calls.some(call => call.url.endsWith("/conversation-1/delete")));
+});
+
+test("keepalives continue while a long tool argument is buffered", async () => {
+  const fake = fakeCoze();
+  let tag;
+  const buffered = async (url, init) => {
+    if (!url.endsWith("/chat/message/send")) return fake.fetcher(url, init);
+    tag = /<coze_tool_call_[0-9a-f]+>/.exec(init.body)?.[0].slice(1, -1);
+    return tagStream(tag, 120);
+  };
+  const toolOptions = {
+    active: true,
+    tools: [{ type: "function", function: {
+      name: "get_weather", parameters: { type: "object" },
+    } }],
+    toolChoice: "auto",
+    parallelToolCalls: true,
+  };
+  const response = await projectReply({
+    access: "buffer-access", projectId: "7000000000000000002",
+    model: "glm-5.3-flash", messages, toolOptions, stream: true,
+    reuseSession: false,
+    signal: new AbortController().signal, fetcher: buffered,
+    firstEventGraceMs: 200, heartbeatMs: 15,
+  });
+  assert.equal(response.status, 200);
+  const body = await response.text();
+  assert.ok(tag);
+  assert.match(body, /: keepalive/);
+  assert.match(body, /"tool_calls"/);
+  assert.match(body, /"finish_reason":"tool_calls"/);
+  assert.ok(fake.calls.some(call => call.url.endsWith("/conversation-1/delete")));
+});
+
+test("a fast quota failure still throws before the stream opens", async () => {
+  const fake = fakeCoze({ streamed: billingEvents });
+  await assert.rejects(projectReply({
+    access: "quota-fast", projectId: "7000000000000000002",
+    model: "glm-5.3-flash", messages, stream: true,
+    signal: new AbortController().signal, fetcher: fake.fetcher,
+    firstEventGraceMs: 500, heartbeatMs: 15,
+  }), { status: 429 });
+  assert.ok(fake.calls.some(call => call.url.endsWith("/conversation-1/delete")));
+});
+
+const weatherTools = {
+  active: true,
+  toolChoice: "auto",
+  parallelToolCalls: true,
+  tools: [{
+    type: "function",
+    function: {
+      name: "get_weather",
+      description: "查询天气",
+      parameters: {
+        type: "object",
+        properties: { city: { type: "string" } },
+        required: ["city"],
+      },
+    },
+  }],
+};
+
+function scriptedCoze({
+  sends = [],
+  createIds = [],
+  projectTools,
+  updateStatus = [],
+  deleteDelayMs = 0,
+} = {}) {
+  const calls = [];
+  let createCount = 0;
+  let sendCount = 0;
+  let updateCount = 0;
+  let historyCount = 0;
+  const fetcher = async (url, init) => {
+    calls.push({ url, init });
+    if (url.endsWith("/v1/api/project/tools")) {
+      if (projectTools === "error" || projectTools === undefined) {
+        throw new Error("tools unavailable");
+      }
+      return Response.json(projectTools);
+    }
+    if (url.endsWith("/conversation/create")) {
+      createCount += 1;
+      const id = createIds[createCount - 1] ?? `conversation-${createCount}`;
+      return Response.json({ code: 0, Data: { id } });
+    }
+    if (url.includes("/update_setting")) {
+      updateCount += 1;
+      const status = updateStatus[updateCount - 1] ?? 0;
+      if (status) return Response.json({ code: status, msg: "参数错误" }, { status });
+      return Response.json({ code: 0 });
+    }
+    if (url.includes("/chat/history")) {
+      historyCount += 1;
+      return Response.json({ code: 0, session_id: "session-1" });
+    }
+    if (url.includes("/get_frontier_key")) {
+      return Response.json({ code: 0, data: { device_id: "7000000000000000042" } });
+    }
+    if (url.endsWith("/chat/message/send")) {
+      const index = sendCount;
+      sendCount += 1;
+      const spec = sends[index];
+      if (typeof spec === "function") return spec(init);
+      if (spec instanceof Response) return spec;
+      if (spec?.error) return upstream(spec.error);
+      return upstream(spec ?? []);
+    }
+    if (url.includes("/conversation/") && url.endsWith("/delete")) {
+      if (deleteDelayMs) await new Promise(resolve => setTimeout(resolve, deleteDelayMs));
+      return Response.json({ code: 0 });
+    }
+    throw new Error("unexpected request " + url);
+  };
+  return {
+    calls,
+    fetcher,
+    counts: () => ({ createCount, sendCount, updateCount, historyCount }),
+  };
+}
+
+function promptOf(init) {
+  return JSON.parse(init.body).message.content.query.prompt[0].content.text;
+}
+
+function tagOf(prompt) {
+  return /<coze_tool_call_[0-9a-f]+>/.exec(prompt)?.[0].slice(1, -1) ?? "";
+}
+
+function toolCallSend(tags) {
+  return (init) => {
+    const tag = tagOf(promptOf(init));
+    tags.push(tag);
+    return upstream([
+      { type: "answer", content: {
+        answer: `<${tag}>{"name":"get_weather","arguments":{"city":"北京"}}</${tag}>`,
+      } },
+      { type: "message_end", content: { message_end: { code: "0" } } },
+    ]);
+  };
+}
+
+function textSend(text, tags) {
+  return (init) => {
+    tags?.push(tagOf(promptOf(init)));
+    return upstream([
+      { type: "answer", content: { answer: text } },
+      { type: "message_end", content: { message_end: { code: "0" } } },
+    ]);
+  };
+}
+
+test("project setup disables every advertised cloud tool and clears skills", async () => {
+  const fake = scriptedCoze({
+    projectTools: { code: 0, data: { project_types: [
+      { tools: [{ name: "search" }, { name: "read_file" }] },
+    ] } },
+    sends: [answerEvents],
+  });
+  await projectReply({
+    access: "setup-tools", projectId: "123", model: "glm-5.3-flash",
+    messages, stream: false, reuseSession: false,
+    signal: new AbortController().signal, fetcher: fake.fetcher,
+  });
+  const update = fake.calls.find(call => call.url.includes("/update_setting"));
+  const body = JSON.parse(update.init.body);
+  assert.deepEqual(body.skill_setting, { skills: [] });
+  assert.equal(body.agent_tools.search, false);
+  assert.equal(body.agent_tools.read_file, false);
+  assert.equal(body.agent_tools.enable_image_gen, false);
+  assert.equal(body.agent_tools.enable_web_search, false);
+});
+
+test("project setup falls back when the cloud tool catalogue fails", async () => {
+  const fake = scriptedCoze({ projectTools: "error", sends: [answerEvents] });
+  await projectReply({
+    access: "setup-tools-error", projectId: "123", model: "glm-5.3-flash",
+    messages, stream: false, reuseSession: false,
+    signal: new AbortController().signal, fetcher: fake.fetcher,
+  });
+  const update = fake.calls.find(call => call.url.includes("/update_setting"));
+  assert.deepEqual(JSON.parse(update.init.body).agent_tools, {
+    enable_image_gen: false,
+    enable_web_search: false,
+  });
+});
+
+test("project setup retries without skill_setting on HTTP 400", async () => {
+  const fake = scriptedCoze({
+    projectTools: "error",
+    updateStatus: [400],
+    sends: [answerEvents],
+  });
+  await projectReply({
+    access: "setup-legacy", projectId: "123", model: "glm-5.3-flash",
+    messages, stream: false, reuseSession: false,
+    signal: new AbortController().signal, fetcher: fake.fetcher,
+  });
+  const updates = fake.calls.filter(call => call.url.includes("/update_setting"));
+  assert.equal(updates.length, 2);
+  assert.ok(JSON.parse(updates[0].init.body).skill_setting);
+  assert.equal(JSON.parse(updates[1].init.body).skill_setting, undefined);
+});
+
+test("a tool_request marks the turn dirty and keeps it out of the pool", async () => {
+  const dirtyEvents = [
+    { type: "message_start", content: { message_start: {} } },
+    { type: "tool_request", content: { tool_request: { name: "search" } } },
+    { type: "answer", content: { answer: "ok" } },
+    { type: "message_end", content: { message_end: { code: "0" } } },
+  ];
+  const fake = scriptedCoze({
+    projectTools: "error",
+    sends: [dirtyEvents, answerEvents],
+  });
+  const first = await projectReply({
+    access: "dirty-pool", projectId: "123", model: "glm-5.3-flash",
+    messages: [{ role: "user", content: "one" }], stream: false,
+    signal: new AbortController().signal, fetcher: fake.fetcher,
+  });
+  assert.equal((await first.json()).choices[0].message.content, "ok");
+  assert.ok(fake.calls.some(call => call.url.endsWith("/conversation-1/delete")));
+  await projectReply({
+    access: "dirty-pool", projectId: "123", model: "glm-5.3-flash",
+    messages: [
+      { role: "user", content: "one" },
+      { role: "assistant", content: "ok" },
+      { role: "user", content: "next" },
+    ],
+    stream: false, signal: new AbortController().signal, fetcher: fake.fetcher,
+  });
+  assert.equal(fake.counts().createCount, 2);
+});
+
+test("a tool_request with no answer reports the cloud-tool mistake", async () => {
+  const fake = scriptedCoze({
+    projectTools: "error",
+    sends: [[
+      { type: "message_start", content: { message_start: {} } },
+      { type: "tool_request", content: { tool_request: { name: "search" } } },
+      { type: "message_end", content: { message_end: { code: "0" } } },
+    ]],
+  });
+  await assert.rejects(projectReply({
+    access: "dirty-empty", projectId: "123", model: "glm-5.3-flash",
+    messages, stream: true,
+    signal: new AbortController().signal, fetcher: fake.fetcher,
+  }), { status: 502, message: /误触发了平台内置工具/ });
+  assert.ok(fake.calls.some(call => call.url.endsWith("/conversation-1/delete")));
+});
+
+test("a tool loop reuses the same conversation with a delta prompt", async () => {
+  const tags = [];
+  const fake = scriptedCoze({
+    projectTools: "error",
+    sends: [toolCallSend(tags), textSend("晴 25 度", tags)],
+  });
+  const first = await projectReply({
+    access: "reuse-loop", projectId: "123", model: "glm-5.3-flash",
+    messages: [{ role: "user", content: "请查询北京天气" }],
+    toolOptions: { ...weatherTools, toolChoice: "required" },
+    stream: false, signal: new AbortController().signal, fetcher: fake.fetcher,
+  });
+  assert.equal((await first.json()).choices[0].finish_reason, "tool_calls");
+  const secondMessages = [
+    { role: "user", content: "请查询北京天气" },
+    { role: "assistant", content: null, tool_calls: [{
+      id: "regenerated-id", type: "function",
+      function: { name: "get_weather", arguments: '{"city": "北京"}' },
+    }] },
+    { role: "tool", tool_call_id: "regenerated-id", name: "get_weather", content: "晴 25 度" },
+  ];
+  const second = await projectReply({
+    access: "reuse-loop", projectId: "123", model: "glm-5.3-flash",
+    messages: secondMessages,
+    toolOptions: { ...weatherTools, toolChoice: "auto" },
+    stream: false, signal: new AbortController().signal, fetcher: fake.fetcher,
+  });
+  assert.equal((await second.json()).choices[0].message.content, "晴 25 度");
+  const counts = fake.counts();
+  assert.equal(counts.createCount, 1);
+  assert.equal(counts.updateCount, 1);
+  assert.equal(counts.historyCount, 1);
+  assert.equal(counts.sendCount, 2);
+  const secondPrompt = promptOf(
+    fake.calls.filter(call => call.url.endsWith("/chat/message/send"))[1].init,
+  );
+  assert.match(secondPrompt, /\[TOOL_RESULT/);
+  assert.match(secondPrompt, /晴 25 度/);
+  assert.doesNotMatch(secondPrompt, /请查询北京天气/);
+  assert.ok(tags[0]);
+  assert.equal(tags[1], tags[0]);
+  assert.match(secondPrompt, new RegExp(`<${tags[0]}>`));
+});
+
+test("changed history, model or tools never reuse an idle session", async () => {
+  const answer = [
+    { type: "answer", content: { answer: "ok" } },
+    { type: "message_end", content: { message_end: { code: "0" } } },
+  ];
+  const fake = scriptedCoze({
+    projectTools: "error",
+    sends: [answer, answer, answer, answer],
+  });
+  const base = {
+    access: "no-reuse", projectId: "123", model: "glm-5.3-flash",
+    stream: false, signal: new AbortController().signal, fetcher: fake.fetcher,
+  };
+  await projectReply({ ...base, messages: [{ role: "user", content: "one" }] });
+  await projectReply({ ...base, messages: [{ role: "user", content: "one modified" }] });
+  await projectReply({ ...base, model: "kimi-k2", messages: [{ role: "user", content: "one" }] });
+  await projectReply({
+    ...base, messages: [{ role: "user", content: "one" }], toolOptions: weatherTools,
+  });
+  assert.equal(fake.counts().createCount, 4);
+});
+
+test("a three-turn tool loop keeps reusing the same conversation", async () => {
+  const tags = [];
+  const fake = scriptedCoze({
+    projectTools: "error",
+    sends: [
+      toolCallSend(tags),
+      toolCallSend(tags),
+      textSend("完成", tags),
+    ],
+  });
+  const firstMessages = [{ role: "user", content: "开始" }];
+  await projectReply({
+    access: "reuse-three", projectId: "123", model: "glm-5.3-flash",
+    messages: firstMessages, toolOptions: weatherTools, stream: false,
+    signal: new AbortController().signal, fetcher: fake.fetcher,
+  });
+  const secondMessages = [
+    ...firstMessages,
+    { role: "assistant", content: null, tool_calls: [{
+      id: "call-a", type: "function",
+      function: { name: "get_weather", arguments: '{"city":"北京"}' },
+    }] },
+    { role: "tool", tool_call_id: "call-a", name: "get_weather", content: "晴" },
+  ];
+  await projectReply({
+    access: "reuse-three", projectId: "123", model: "glm-5.3-flash",
+    messages: secondMessages, toolOptions: weatherTools, stream: false,
+    signal: new AbortController().signal, fetcher: fake.fetcher,
+  });
+  const thirdMessages = [
+    ...secondMessages,
+    { role: "assistant", content: null, tool_calls: [{
+      id: "call-b", type: "function",
+      function: { name: "get_weather", arguments: '{"city":"北京"}' },
+    }] },
+    { role: "tool", tool_call_id: "call-b", name: "get_weather", content: "多云" },
+  ];
+  const third = await projectReply({
+    access: "reuse-three", projectId: "123", model: "glm-5.3-flash",
+    messages: thirdMessages, toolOptions: weatherTools, stream: false,
+    signal: new AbortController().signal, fetcher: fake.fetcher,
+  });
+  assert.equal((await third.json()).choices[0].message.content, "完成");
+  const counts = fake.counts();
+  assert.equal(counts.createCount, 1);
+  assert.equal(counts.updateCount, 1);
+  assert.equal(counts.historyCount, 1);
+  assert.equal(counts.sendCount, 3);
+  const thirdPrompt = promptOf(
+    fake.calls.filter(call => call.url.endsWith("/chat/message/send"))[2].init,
+  );
+  assert.match(thirdPrompt, /多云/);
+  assert.doesNotMatch(thirdPrompt, /开始/);
+  assert.equal(tags.length, 3);
+  assert.equal(tags[1], tags[0]);
+  assert.equal(tags[2], tags[0]);
+});
+
+test("a forked assistant reply never reuses the old session", async () => {
+  const answer = [
+    { type: "answer", content: { answer: "ok" } },
+    { type: "message_end", content: { message_end: { code: "0" } } },
+  ];
+  const fake = scriptedCoze({
+    projectTools: "error",
+    sends: [answer, answer],
+  });
+  await projectReply({
+    access: "forked", projectId: "123", model: "glm-5.3-flash",
+    messages: [{ role: "user", content: "one" }], stream: false,
+    signal: new AbortController().signal, fetcher: fake.fetcher,
+  });
+  await projectReply({
+    access: "forked", projectId: "123", model: "glm-5.3-flash",
+    messages: [
+      { role: "user", content: "one" },
+      { role: "assistant", content: "a different answer" },
+      { role: "user", content: "next" },
+    ],
+    stream: false, signal: new AbortController().signal, fetcher: fake.fetcher,
+  });
+  assert.equal(fake.counts().createCount, 2);
+});
+
+test("a rejected reused session falls back to a fresh full-prompt session", async () => {
+  const tags = [];
+  const fake = scriptedCoze({
+    projectTools: "error",
+    sends: [
+      toolCallSend(tags),
+      new Response(null, { status: 500 }),
+      textSend("ok", tags),
+    ],
+  });
+  await projectReply({
+    access: "fallback-loop", projectId: "123", model: "glm-5.3-flash",
+    messages: [{ role: "user", content: "请查询北京天气" }],
+    toolOptions: weatherTools, stream: false,
+    signal: new AbortController().signal, fetcher: fake.fetcher,
+  });
+  const response = await projectReply({
+    access: "fallback-loop", projectId: "123", model: "glm-5.3-flash",
+    messages: [
+      { role: "user", content: "请查询北京天气" },
+      { role: "assistant", content: null, tool_calls: [{
+        id: "call-2", type: "function",
+        function: { name: "get_weather", arguments: '{"city":"北京"}' },
+      }] },
+      { role: "tool", tool_call_id: "call-2", name: "get_weather", content: "晴 25 度" },
+    ],
+    toolOptions: weatherTools, stream: false,
+    signal: new AbortController().signal, fetcher: fake.fetcher,
+  });
+  assert.equal((await response.json()).choices[0].message.content, "ok");
+  const counts = fake.counts();
+  assert.equal(counts.createCount, 2);
+  assert.equal(counts.updateCount, 2);
+  assert.equal(counts.sendCount, 3);
+  const thirdPrompt = promptOf(
+    fake.calls.filter(call => call.url.endsWith("/chat/message/send"))[2].init,
+  );
+  assert.match(thirdPrompt, /请查询北京天气/);
+  assert.match(thirdPrompt, /\[TOOL_RESULT/);
+  assert.ok(fake.calls.some(call => call.url.endsWith("/conversation-1/delete")));
+});
+
+function reusedFollowUp(baseMessages, toolCall) {
+  return [
+    ...baseMessages,
+    { role: "assistant", content: null, tool_calls: [toolCall] },
+    { role: "tool", tool_call_id: toolCall.id, name: "get_weather", content: "晴 25 度" },
+  ];
+}
+
+for (const [label, status, matcher] of [
+  ["429 quota", 429, { status: 429, message: /模型额度不足/ }],
+  ["401 expired", 401, { status: 401 }],
+]) {
+  test(`a reused session hit by ${label} is destroyed without rebuilding`, async () => {
+    const tags = [];
+    const fake = scriptedCoze({
+      projectTools: "error",
+      sends: [
+        toolCallSend(tags),
+        { error: [{
+          type: "error",
+          content: { error: { code: status === 429 ? "120000026" : "700012006", error_msg: status === 429 ? "用户权益不足,请充值" : "login required" } },
+        }] },
+      ],
+    });
+    const firstMessages = [{ role: "user", content: "请查询北京天气" }];
+    await projectReply({
+      access: `no-retry-${status}`, projectId: "123", model: "glm-5.3-flash",
+      messages: firstMessages, toolOptions: weatherTools, stream: false,
+      signal: new AbortController().signal, fetcher: fake.fetcher,
+    });
+    await assert.rejects(projectReply({
+      access: `no-retry-${status}`, projectId: "123", model: "glm-5.3-flash",
+      messages: reusedFollowUp(firstMessages, {
+        id: "call-x", type: "function",
+        function: { name: "get_weather", arguments: '{"city":"北京"}' },
+      }),
+      toolOptions: weatherTools, stream: false,
+      signal: new AbortController().signal, fetcher: fake.fetcher,
+    }), matcher);
+    const counts = fake.counts();
+    assert.equal(counts.createCount, 1);
+    assert.equal(counts.sendCount, 2);
+    assert.ok(fake.calls.some(call => call.url.endsWith("/conversation-1/delete")));
+  });
+}
+
+test("a dirty reused session resets its stats before the fallback rebuild", async () => {
+  const tags = [];
+  const dirtyThenFail = [
+    { type: "message_start", content: { message_start: {} } },
+    { type: "tool_request", content: { tool_request: { name: "search" } } },
+    { type: "error", content: { error: { code: "120000999", error_msg: "测试错误" } } },
+  ];
+  const fake = scriptedCoze({
+    projectTools: "error",
+    sends: [
+      toolCallSend(tags),
+      dirtyThenFail,
+      textSend("降级完成", tags),
+      textSend("第三轮", tags),
+    ],
+  });
+  const firstMessages = [{ role: "user", content: "请查询北京天气" }];
+  await projectReply({
+    access: "dirty-reset", projectId: "123", model: "glm-5.3-flash",
+    messages: firstMessages, toolOptions: weatherTools, stream: false,
+    signal: new AbortController().signal, fetcher: fake.fetcher,
+  });
+  const secondMessages = reusedFollowUp(firstMessages, {
+    id: "call-y", type: "function",
+    function: { name: "get_weather", arguments: '{"city":"北京"}' },
+  });
+  const second = await projectReply({
+    access: "dirty-reset", projectId: "123", model: "glm-5.3-flash",
+    messages: secondMessages, toolOptions: weatherTools, stream: false,
+    signal: new AbortController().signal, fetcher: fake.fetcher,
+  });
+  assert.equal((await second.json()).choices[0].message.content, "降级完成");
+  assert.equal(fake.counts().createCount, 2);
+  // The fallback session is clean, so it can be pooled and reused again.
+  const third = await projectReply({
+    access: "dirty-reset", projectId: "123", model: "glm-5.3-flash",
+    messages: [
+      ...secondMessages,
+      { role: "assistant", content: "降级完成" },
+      { role: "user", content: "继续" },
+    ],
+    toolOptions: weatherTools, stream: false,
+    signal: new AbortController().signal, fetcher: fake.fetcher,
+  });
+  assert.equal((await third.json()).choices[0].message.content, "第三轮");
+  const counts = fake.counts();
+  assert.equal(counts.createCount, 2);
+  assert.equal(counts.sendCount, 4);
+});
+
+test("a reused session sends through the second turn's fetcher", async () => {
+  const tags = [];
+  const first = scriptedCoze({
+    projectTools: "error",
+    sends: [toolCallSend(tags), textSend("第二轮", tags)],
+  });
+  const second = scriptedCoze({
+    projectTools: "error",
+    sends: [textSend("第二轮", tags)],
+  });
+  const firstMessages = [{ role: "user", content: "请查询北京天气" }];
+  await projectReply({
+    access: "fetcher-swap", projectId: "123", model: "glm-5.3-flash",
+    messages: firstMessages, toolOptions: weatherTools, stream: false,
+    signal: new AbortController().signal, fetcher: first.fetcher,
+  });
+  const response = await projectReply({
+    access: "fetcher-swap", projectId: "123", model: "glm-5.3-flash",
+    messages: reusedFollowUp(firstMessages, {
+      id: "call-z", type: "function",
+      function: { name: "get_weather", arguments: '{"city":"北京"}' },
+    }),
+    toolOptions: weatherTools, stream: false,
+    signal: new AbortController().signal, fetcher: second.fetcher,
+  });
+  assert.equal((await response.json()).choices[0].message.content, "第二轮");
+  assert.equal(first.counts().sendCount, 1);
+  assert.equal(second.counts().sendCount, 1);
+  assert.equal(second.counts().createCount, 0);
+});
+
+test("pooling a session never registers SIGINT or SIGTERM listeners", async () => {
+  const before = {
+    sigint: process.listenerCount("SIGINT"),
+    sigterm: process.listenerCount("SIGTERM"),
+  };
+  const fake = scriptedCoze({ projectTools: "error", sends: [answerEvents] });
+  await projectReply({
+    access: "signal-free", projectId: "123", model: "glm-5.3-flash",
+    messages, stream: false,
+    signal: new AbortController().signal, fetcher: fake.fetcher,
+  });
+  assert.equal(process.listenerCount("SIGINT"), before.sigint);
+  assert.equal(process.listenerCount("SIGTERM"), before.sigterm);
+  await clearProjectSessions();
+});
+
+test("an idle session expires and is deleted after sessionTtlMs", async () => {
+  const fake = scriptedCoze({ projectTools: "error", sends: [answerEvents] });
+  await projectReply({
+    access: "ttl-session", projectId: "123", model: "glm-5.3-flash",
+    messages, stream: false, sessionTtlMs: 30,
+    signal: new AbortController().signal, fetcher: fake.fetcher,
+  });
+  assert.equal(fake.counts().createCount, 1);
+  await new Promise(resolve => setTimeout(resolve, 80));
+  assert.ok(fake.calls.some(call => call.url.endsWith("/conversation-1/delete")));
+});
+
+test("an aborted turn is never reused", async () => {
+  const fake = scriptedCoze({ projectTools: "error", sends: [answerEvents] });
+  const controller = new AbortController();
+  const encoder = new TextEncoder();
+  let sendStream;
+  const stalled = async (url, init) => {
+    if (!url.endsWith("/chat/message/send")) return fake.fetcher(url, init);
+    return new Response(new ReadableStream({
+      start(streamController) {
+        sendStream = streamController;
+        streamController.enqueue(encoder.encode('data: {"type":"message_start","content":{"message_start":{}}}\n\n'));
+        streamController.enqueue(encoder.encode('data: {"type":"thinking","content":{"thinking":"先"}}\n\n'));
+      },
+    }), { headers: { "content-type": "text/event-stream" } });
+  };
+  const response = await projectReply({
+    access: "abort-pool", projectId: "123", model: "glm-5.3-flash",
+    messages, stream: true, signal: controller.signal, fetcher: stalled,
+  });
+  const bodyPromise = response.text();
+  controller.abort();
+  const body = await bodyPromise;
+  assert.match(body, /"code":499/);
+  assert.ok(fake.calls.some(call => call.url.endsWith("/conversation-1/delete")));
+  sendStream?.close();
+  await projectReply({
+    access: "abort-pool", projectId: "123", model: "glm-5.3-flash",
+    messages: [
+      ...messages,
+      { role: "assistant", content: "x" },
+      { role: "user", content: "next" },
+    ],
+    stream: false, signal: new AbortController().signal, fetcher: fake.fetcher,
+  });
+  assert.equal(fake.counts().createCount, 2);
+});
+
+test("reuseSession false writes [DONE] before a slow delete finishes", async () => {
+  const fake = scriptedCoze({
+    projectTools: "error",
+    sends: [answerEvents],
+    deleteDelayMs: 300,
+  });
+  const started = Date.now();
+  const response = await projectReply({
+    access: "slow-delete", projectId: "123", model: "glm-5.3-flash",
+    messages, stream: true, reuseSession: false,
+    signal: new AbortController().signal, fetcher: fake.fetcher,
+  });
+  const body = await response.text();
+  assert.match(body, /data: \[DONE\]/);
+  assert.ok(Date.now() - started < 250);
+  await clearProjectSessions();
+  assert.ok(fake.calls.some(call => call.url.endsWith("/conversation-1/delete")));
+});
+
+test("COZE_DEBUG prints one redacted JSON diagnostic line per reply", async () => {
+  const previous = process.env.COZE_DEBUG;
+  const lines = [];
+  const original = console.error;
+  console.error = (...args) => { lines.push(args.join(" ")); };
+  process.env.COZE_DEBUG = "1";
+  try {
+    const fake = scriptedCoze({ projectTools: "error", sends: [answerEvents, answerEvents] });
+    const access = "debug-secret-token";
+    const projectId = "7000000000000099999";
+    await projectReply({
+      access, projectId, model: "glm-5.3-flash",
+      messages: [{ role: "user", content: "PROMPT_SECRET" }],
+      stream: false, reuseSession: false,
+      signal: new AbortController().signal, fetcher: fake.fetcher,
+    });
+    const response = await projectReply({
+      access, projectId, model: "glm-5.3-flash",
+      messages: [{ role: "user", content: "PROMPT_SECRET" }],
+      stream: true, reuseSession: false,
+      signal: new AbortController().signal, fetcher: fake.fetcher,
+    });
+    await response.text();
+  } finally {
+    console.error = original;
+    if (previous === undefined) delete process.env.COZE_DEBUG;
+    else process.env.COZE_DEBUG = previous;
+  }
+  assert.equal(lines.length, 2);
+  for (const line of lines) {
+    assert.match(line, /^\[coze-home:project\] /);
+    const data = JSON.parse(line.slice("[coze-home:project] ".length));
+    assert.equal(data.model, "glm-5.3-flash");
+    assert.equal(typeof data.stream, "boolean");
+    assert.equal(data.status, "ok");
+    assert.equal(data.error_status, null);
+    assert.equal(typeof data.total_ms, "number");
+    assert.ok(data.seen_events);
+  }
+  const joined = lines.join("\n");
+  assert.doesNotMatch(joined, /debug-secret-token|7000000000000099999|PROMPT_SECRET/);
 });

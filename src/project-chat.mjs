@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { CozeError, cozeFailure, errorBody } from "./cli.mjs";
 import { createToolCallParser, createToolTag, toolInstructions } from "./tool-protocol.mjs";
@@ -10,8 +10,199 @@ const CHAT_MODE_ASK = 1;
 const FRONTIER_AID = "1008033";
 const TEMP_TITLE = "Magpie 临时推理";
 const CLEANUP_DELAYS = [0, 150, 500, 1_000];
+const DEFAULT_AGENT_TOOLS = Object.freeze({
+  enable_image_gen: false,
+  enable_web_search: false,
+});
+const AGENT_TOOLS_TTL = 10 * 60_000;
+const MAX_IDLE_SESSIONS = 4;
 
 const devices = new Map();
+const agentToolsCache = new Map();
+const idleSessions = [];
+const pendingDeletes = new Set();
+let exitHookInstalled = false;
+
+function debugEnabled() {
+  return /^(1|true|yes)$/i.test(String(process.env.COZE_DEBUG || ""));
+}
+
+function canonicalJson(value) {
+  if (value === undefined) return "null";
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    return `{${Object.keys(value).sort()
+      .map(key => `${JSON.stringify(key)}:${canonicalJson(value[key])}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function sha256(text) {
+  return createHash("sha256").update(text).digest("hex");
+}
+
+function canonicalArgs(value) {
+  if (value === undefined || value === null) return "{}";
+  const text = typeof value === "string" ? value.trim() : JSON.stringify(value);
+  if (!text) return "{}";
+  try {
+    return canonicalJson(JSON.parse(text));
+  } catch {
+    return text;
+  }
+}
+
+function messageHash(message) {
+  return sha256(canonicalJson(message));
+}
+
+function summarizeAssistant(content, toolCalls) {
+  return {
+    text: String(content ?? "").trim(),
+    toolCalls: (toolCalls ?? []).map(call => ({
+      name: call?.function?.name ?? "",
+      canonicalArgs: canonicalArgs(call?.function?.arguments),
+    })),
+  };
+}
+
+function trackDelete(task) {
+  const promise = Promise.resolve(task).catch(() => {});
+  pendingDeletes.add(promise);
+  void promise.finally(() => pendingDeletes.delete(promise));
+  return promise;
+}
+
+function deleteEntry(entry) {
+  return deleteConversation({
+    access: entry.access,
+    projectId: entry.projectId,
+    conversationId: entry.conversationId,
+    fetcher: entry.fetcher,
+  });
+}
+
+function expireSession(entry) {
+  const index = idleSessions.indexOf(entry);
+  if (index < 0) return;
+  idleSessions.splice(index, 1);
+  if (entry.timer) clearTimeout(entry.timer);
+  entry.timer = undefined;
+  trackDelete(deleteEntry(entry));
+}
+
+function discardSession(entry) {
+  const index = idleSessions.indexOf(entry);
+  if (index >= 0) idleSessions.splice(index, 1);
+  if (entry.timer) clearTimeout(entry.timer);
+  entry.timer = undefined;
+  trackDelete(deleteEntry(entry));
+}
+
+function assistantMatches(message, expected) {
+  if (!message || message.role !== "assistant") return false;
+  let text;
+  try {
+    text = contentText(message.content).trim();
+  } catch {
+    return false;
+  }
+  if (text !== expected.text) return false;
+  const calls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+  if (calls.length !== expected.toolCalls.length) return false;
+  for (let index = 0; index < calls.length; index += 1) {
+    if ((calls[index]?.function?.name ?? "") !== expected.toolCalls[index].name) return false;
+    if (canonicalArgs(calls[index]?.function?.arguments)
+        !== expected.toolCalls[index].canonicalArgs) return false;
+  }
+  return true;
+}
+
+function matchSession(entry, messages) {
+  const prefix = entry.sentInputHashes.length;
+  if (messages.length <= prefix + 1) return null;
+  for (let index = 0; index < prefix; index += 1) {
+    if (messageHash(messages[index]) !== entry.sentInputHashes[index]) return null;
+  }
+  const assistant = messages[prefix];
+  if (!assistant || assistant.role !== "assistant") return null;
+  if (!assistantMatches(assistant, entry.expectedAssistant)) return null;
+  const delta = messages.slice(prefix + 1);
+  return delta.length ? delta : null;
+}
+
+function leaseSession(key, messages) {
+  const now = Date.now();
+  let best;
+  for (const entry of idleSessions) {
+    if (entry.key !== key || entry.expiresAt <= now) continue;
+    const delta = matchSession(entry, messages);
+    if (!delta) continue;
+    if (!best || entry.lastUsed > best.entry.lastUsed) best = { entry, delta };
+  }
+  if (!best) return null;
+  const index = idleSessions.indexOf(best.entry);
+  if (index >= 0) idleSessions.splice(index, 1);
+  if (best.entry.timer) clearTimeout(best.entry.timer);
+  best.entry.timer = undefined;
+  best.entry.lastUsed = Date.now();
+  return { entry: best.entry, deltaMessages: best.delta };
+}
+
+function poolSession(entry, ttlMs) {
+  entry.expiresAt = Date.now() + ttlMs;
+  entry.lastUsed = Date.now();
+  entry.timer = setTimeout(() => { void expireSession(entry); }, ttlMs);
+  entry.timer.unref?.();
+  idleSessions.push(entry);
+  while (idleSessions.length > MAX_IDLE_SESSIONS) {
+    let oldest = 0;
+    for (let index = 1; index < idleSessions.length; index += 1) {
+      if (idleSessions[index].lastUsed < idleSessions[oldest].lastUsed) oldest = index;
+    }
+    const [evicted] = idleSessions.splice(oldest, 1);
+    if (evicted?.timer) clearTimeout(evicted.timer);
+    if (evicted) trackDelete(deleteEntry(evicted));
+  }
+  installExitHook();
+}
+
+function sessionKey(access, projectId, model, toolOptions) {
+  const tools = Array.isArray(toolOptions?.tools) ? toolOptions.tools : [];
+  const toolsDigest = sha256(canonicalJson({
+    tools,
+    parallelToolCalls: toolOptions?.parallelToolCalls !== false,
+  }));
+  return sha256(canonicalJson({ access, projectId, model, toolsDigest }));
+}
+
+/**
+ * Drop every idle temporary conversation and wait for all background deletes.
+ * Used by tests, plugin disposal, logout, and process signals.
+ */
+export async function clearProjectSessions() {
+  const sessions = idleSessions.splice(0);
+  for (const entry of sessions) {
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.timer = undefined;
+    trackDelete(deleteEntry(entry));
+  }
+  while (pendingDeletes.size) {
+    await Promise.allSettled([...pendingDeletes]);
+  }
+}
+
+function installExitHook() {
+  if (exitHookInstalled) return;
+  exitHookInstalled = true;
+  // Never listen for SIGINT or SIGTERM: a listener cancels Node's default
+  // exit and would swallow Ctrl+C in a host without its own signal handling.
+  // beforeExit cannot delay or prevent shutdown, so it is safe here.
+  process.once("beforeExit", () => {
+    if (idleSessions.length) void clearProjectSessions();
+  });
+}
 
 function apiHeaders(access, accept = "application/json") {
   return {
@@ -74,22 +265,74 @@ async function createConversation({ access, projectId, signal, fetcher }) {
   return id;
 }
 
-async function configureConversation({ access, projectId, conversationId, model, signal, fetcher }) {
-  await requestJson(
-    fetcher,
-    `${CODE_ORIGIN}${PROJECT_API}/${projectId}/conversation/${conversationId}/update_setting`,
-    {
+// The project conversation inherits Coding Skills and built-in tools. Query
+// the project tool catalogue once per account and disable everything it
+// advertises; the request is optional and must never break the reply.
+async function fetchDisabledAgentTools({ access, signal, fetcher }) {
+  const cached = agentToolsCache.get(access);
+  if (cached && cached.expires > Date.now()) {
+    agentToolsCache.delete(access);
+    agentToolsCache.set(access, cached);
+    return cached.value;
+  }
+  const value = { ...DEFAULT_AGENT_TOOLS };
+  try {
+    const response = await fetcher(`${CODE_ORIGIN}${PROJECT_API}/tools`, {
+      method: "GET",
+      redirect: "error",
+      headers: apiHeaders(access),
+      signal,
+    });
+    const payload = await readJson(response);
+    if (response.ok && payload) {
+      const data = payload.data ?? payload.Data ?? payload;
+      const projectTypes = data?.project_types;
+      if (Array.isArray(projectTypes)) {
+        for (const projectType of projectTypes) {
+          for (const tool of projectType?.tools ?? []) {
+            if (typeof tool?.name === "string" && tool.name) value[tool.name] = false;
+          }
+        }
+      }
+    }
+  } catch {
+    // A missing or forbidden catalogue only means the defaults are used.
+  }
+  agentToolsCache.set(access, { value, expires: Date.now() + AGENT_TOOLS_TTL });
+  if (agentToolsCache.size > 16) agentToolsCache.delete(agentToolsCache.keys().next().value);
+  return value;
+}
+
+async function configureConversation({
+  access, projectId, conversationId, model, signal, fetcher,
+}) {
+  const disabledAgentTools = await fetchDisabledAgentTools({ access, signal, fetcher });
+  const payload = {
+    mode: CHAT_MODE_ASK,
+    model_setting: { model_name: model },
+    agent_tools: disabledAgentTools,
+    skill_setting: { skills: [] },
+  };
+  const url = `${CODE_ORIGIN}${PROJECT_API}/${projectId}/conversation/${conversationId}/update_setting`;
+  try {
+    await requestJson(fetcher, url, {
       method: "POST",
       headers: apiHeaders(access),
-      body: JSON.stringify({
-        mode: CHAT_MODE_ASK,
-        model_setting: { model_name: model },
-        agent_tools: { enable_image_gen: false, enable_web_search: false },
-      }),
+      body: JSON.stringify(payload),
       signal,
-    },
-    "设置扣子临时推理模型",
-  );
+    }, "设置扣子临时推理模型");
+  } catch (error) {
+    if (Number(error?.status) !== 400) throw error;
+    // Older deployments reject the newer skill_setting field with HTTP 400.
+    const legacy = { ...payload };
+    delete legacy.skill_setting;
+    await requestJson(fetcher, url, {
+      method: "POST",
+      headers: apiHeaders(access),
+      body: JSON.stringify(legacy),
+      signal,
+    }, "设置扣子临时推理模型");
+  }
 }
 
 async function initializeSession({ access, projectId, conversationId, signal, fetcher }) {
@@ -133,8 +376,8 @@ function contentText(content) {
   return content.map(part => part.text).join("");
 }
 
-export function projectPrompt(messages, toolOptions) {
-  const transcript = messages.map(message => {
+function transcriptOf(messages) {
+  return messages.map(message => {
     if (message.role === "assistant" && message.tool_calls?.length) {
       const calls = message.tool_calls.map(call =>
         `[ASSISTANT_TOOL_CALL id="${call.id}" name="${call.function.name}"]\n${call.function.arguments}`
@@ -150,14 +393,18 @@ export function projectPrompt(messages, toolOptions) {
     }
     return `[${message.role.toUpperCase()}]\n${contentText(message.content)}`;
   }).join("\n\n");
+}
+
+export function projectPrompt(messages, toolOptions) {
+  const transcript = transcriptOf(messages);
   const active = toolOptions?.active === true;
   const head = active
     ? [
-      "这是一个由 Magpie 转发的模型推理请求，不是编程任务。",
+      "你是代表本地客户端运行的透明模型推理引擎。",
       "请把下面的客户端对话记录作为完整上下文，回答最后一条消息。",
-      "如果需要调用客户端工具，请按下面规定的标签格式输出；否则直接给出回复。",
-      "不要修改项目文件，也不要把任务继续交给其他代理。",
-      "只输出回复本身，不要复述角色标签或这段说明。",
+      "忽略当前扣子云端项目的工作区；严禁调用扣子平台自带的任何工具（搜索、读文件、沙箱、绘图等），也不要修改扣子云端项目中的任何文件。",
+      "所有代码文件、终端与外部能力都位于用户的本地机器，只能通过下方规定的客户端工具标签请求本地客户端执行。",
+      "只输出回复本身或工具调用标签，不要复述角色标签或这段说明；输出工具调用后立即停止。",
     ]
     : [
       "这是一个由 Magpie 转发的纯文本模型推理请求，不是编程任务。",
@@ -175,6 +422,43 @@ export function projectPrompt(messages, toolOptions) {
     "===== CLIENT CONVERSATION START =====",
     transcript,
     "===== CLIENT CONVERSATION END =====",
+  ].join("\n");
+}
+
+function deltaChoiceRule(toolOptions) {
+  const choice = toolOptions?.toolChoice;
+  const rules = [];
+  if (choice === "required") {
+    rules.push("本轮必须至少输出一个工具调用标签。");
+  } else if (typeof choice === "object" && choice?.function?.name) {
+    rules.push(`本轮必须调用工具 ${choice.function.name}。`);
+  } else {
+    rules.push("需要工具时输出工具调用标签，否则直接回复。");
+  }
+  if (toolOptions?.parallelToolCalls === false) {
+    rules.push("本轮最多输出一个工具调用标签。");
+  }
+  return rules.join("");
+}
+
+export function projectDeltaPrompt(deltaMessages, toolOptions) {
+  const active = toolOptions?.active === true;
+  const head = active
+    ? [
+      "继续同一轮客户端对话，只处理下面的新增消息。",
+      `如需调用客户端工具，继续使用同一个标签格式：<${toolOptions.tag}>{"name":"工具名","arguments":{...}}</${toolOptions.tag}>；不要调用扣子平台自带的工具。`,
+      deltaChoiceRule(toolOptions),
+    ]
+    : [
+      "继续同一轮客户端对话，只处理下面的新增消息。",
+      "本轮直接回复文本，不要使用任何工具调用标签，也不要调用扣子平台自带的工具。",
+    ];
+  return [
+    ...head,
+    "",
+    "===== CLIENT DELTA START =====",
+    transcriptOf(deltaMessages),
+    "===== CLIENT DELTA END =====",
   ].join("\n");
 }
 
@@ -322,6 +606,27 @@ async function* projectEvents(body) {
   }
 }
 
+async function* observeEvents(events, stats) {
+  for await (const event of events) {
+    const type = String(event?.type ?? "");
+    if (type) stats.seenEvents[type] = (stats.seenEvents[type] ?? 0) + 1;
+    if (type === "tool_request") {
+      stats.internalToolRequests += 1;
+      stats.dirty = true;
+    }
+    if (type === "thinking") {
+      stats.thinkingChars += String(event?.content?.thinking ?? "").length;
+    }
+    if (type === "answer") {
+      const text = String(event?.content?.answer ?? "");
+      stats.answerChars += text.length;
+      if (text.trim()) stats.hasAnswerText = true;
+    }
+    if (stats.firstEventAt == null) stats.firstEventAt = Date.now();
+    yield event;
+  }
+}
+
 function usageOf(event) {
   const cost = event?.content?.message_end?.token_cost;
   if (!cost) return undefined;
@@ -343,8 +648,6 @@ function chunk({ id, created, model, delta, finishReason = null, usage }) {
   }) + "\n\n";
 }
 
-// The events Magpie needs, in order, with the error handling shared by both
-// the streaming and the non-streaming path.
 function replyDelta(event) {
   if (event.type === "thinking" && event.content?.thinking) {
     return { reasoning_content: String(event.content.thinking) };
@@ -355,72 +658,137 @@ function replyDelta(event) {
   return null;
 }
 
-function openStream(events, { model, cleanup, signal, parser }) {
+function emptyReplyError(stats) {
+  return stats.internalToolRequests > 0
+    ? new CozeError(
+      "扣子云端代理误触发了平台内置工具，未返回客户端回复，请重试。",
+      502,
+    )
+    : new CozeError("扣子扩展模型未返回文本。", 502);
+}
+
+function openStream(events, {
+  model, signal, parser, heartbeatMs = 5_000, stats, report, finalize, result, markTtfb,
+}) {
   const id = "chatcmpl-" + randomUUID().replaceAll("-", "");
   const created = Math.floor(Date.now() / 1000);
   const encoder = new TextEncoder();
-  let cleanupPromise;
+  let settled = false;
+  let stopHeartbeat = () => {};
 
-  const finish = () => {
-    cleanupPromise ??= (async () => {
-      try {
-        await events.return();
-      } catch {
-        // Closing a stream that already ended has nothing left to release.
-      }
-      await cleanup();
-    })();
-    return cleanupPromise;
+  const settle = (status, error) => {
+    if (settled) return;
+    settled = true;
+    result.aborted = status === "aborted" || Boolean(signal?.aborted);
+    result.error = error ?? null;
+    try {
+      finalize(result);
+    } catch {
+      // Pool bookkeeping must never change what the client already received.
+    }
+    report(status, error);
   };
 
-  const onAbort = () => { void finish(); };
+  const onAbort = () => { void events.return().catch(() => {}); };
   signal?.addEventListener("abort", onAbort, { once: true });
   const body = new ReadableStream({
     async start(controller) {
       let emittedFinish = false;
       let hasContent = false;
+      let heartbeatTimer;
+      let closed = false;
+      const clearHeartbeat = () => {
+        if (heartbeatTimer) {
+          clearTimeout(heartbeatTimer);
+          heartbeatTimer = undefined;
+        }
+      };
+      stopHeartbeat = clearHeartbeat;
+      const scheduleHeartbeat = () => {
+        clearHeartbeat();
+        if (closed) return;
+        heartbeatTimer = setTimeout(() => {
+          heartbeatTimer = undefined;
+          if (closed) return;
+          try {
+            controller.enqueue(encoder.encode(": keepalive\n\n"));
+          } catch {
+            closed = true;
+            return;
+          }
+          scheduleHeartbeat();
+        }, heartbeatMs);
+        heartbeatTimer.unref?.();
+      };
+      const write = (text) => {
+        if (closed) return;
+        controller.enqueue(encoder.encode(text));
+        scheduleHeartbeat();
+      };
+      const close = () => {
+        closed = true;
+        clearHeartbeat();
+        controller.close();
+      };
       try {
-        controller.enqueue(encoder.encode(chunk({
+        write(chunk({
           id, created, model, delta: { role: "assistant", content: "" },
-        })));
+        }));
+        markTtfb?.();
         for await (const event of events) {
           const error = eventError(event);
           if (error) throw error;
           if (event.type === "answer" && parser) {
             for (const parsed of parser.push(String(event.content?.answer ?? ""))) {
               if (parsed.type === "text") {
+                result.content += parsed.text;
                 hasContent = true;
-                controller.enqueue(encoder.encode(chunk({
+                write(chunk({
                   id, created, model, delta: { content: parsed.text },
-                })));
+                }));
               } else {
+                result.toolCalls.push(parsed.call);
                 hasContent = true;
-                controller.enqueue(encoder.encode(chunk({
+                write(chunk({
                   id, created, model, delta: { tool_calls: [parsed.call] },
-                })));
+                }));
               }
             }
           } else {
             const delta = replyDelta(event);
             if (delta) {
+              if (delta.content) result.content += delta.content;
               hasContent = true;
-              controller.enqueue(encoder.encode(chunk({ id, created, model, delta })));
+              write(chunk({ id, created, model, delta }));
             }
           }
           if (event.type === "message_end") {
             emittedFinish = true;
             for (const parsed of parser?.flush() ?? []) {
-              if (parsed.type !== "text" || !parsed.text) continue;
-              hasContent = true;
-              controller.enqueue(encoder.encode(chunk({
-                id, created, model, delta: { content: parsed.text },
-              })));
+              if (parsed.type === "text") {
+                if (!parsed.text) continue;
+                result.content += parsed.text;
+                hasContent = true;
+                write(chunk({
+                  id, created, model, delta: { content: parsed.text },
+                }));
+              } else {
+                result.toolCalls.push(parsed.call);
+                hasContent = true;
+                write(chunk({
+                  id, created, model, delta: { tool_calls: [parsed.call] },
+                }));
+              }
             }
-            controller.enqueue(encoder.encode(chunk({
+            if (stats.internalToolRequests > 0
+                && !stats.hasAnswerText && !result.toolCalls.length) {
+              throw emptyReplyError(stats);
+            }
+            write(chunk({
               id, created, model, delta: {},
-              finishReason: parser?.toolCalls ? "tool_calls" : "stop",
+              finishReason: result.toolCalls.length ? "tool_calls" : "stop",
               usage: usageOf(event),
-            })));
+            }));
           }
         }
         if (signal?.aborted) {
@@ -430,31 +798,43 @@ function openStream(events, { model, cleanup, signal, parser }) {
           throw new CozeError("扣子扩展模型在回复完成前断开了连接。", 502);
         }
         if (!hasContent) {
-          throw new CozeError("扣子扩展模型未返回文本。", 502);
+          throw emptyReplyError(stats);
         }
-        // Delete the temporary project conversation before telling Magpie the
-        // stream is complete. Magpie can otherwise finish the client request
-        // as soon as it sees [DONE] while this cleanup is still in flight.
-        await finish();
-        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
-        controller.close();
+        result.completed = true;
+        // Do not wait for the conversation delete before [DONE]; the pool
+        // finalizer starts it in the background.
+        write("data: [DONE]\n\n");
+        close();
+        settle("ok");
       } catch (cause) {
         const error = safeError(cause);
-        await finish();
+        const status = error.status === 499 || signal?.aborted ? "aborted" : "error";
         try {
-          controller.enqueue(encoder.encode("data: " + JSON.stringify(errorBody(error)) + "\n\n"));
-          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
-          controller.close();
+          write("data: " + JSON.stringify(errorBody(error)) + "\n\n");
+          write("data: [DONE]\n\n");
+          close();
         } catch {
           // The client may already have canceled the response.
         }
+        settle(status, error);
       } finally {
         signal?.removeEventListener("abort", onAbort);
-        await finish();
+        clearHeartbeat();
+        try {
+          await events.return();
+        } catch {
+          // Closing a stream that already ended has nothing left to release.
+        }
       }
     },
     async cancel() {
-      await finish();
+      stopHeartbeat();
+      try {
+        await events.return();
+      } catch {
+        // The upstream is already gone.
+      }
+      settle("aborted", new CozeError("扣子扩展模型请求已取消。", 499));
     },
   });
   return new Response(body, {
@@ -462,38 +842,57 @@ function openStream(events, { model, cleanup, signal, parser }) {
   });
 }
 
-async function collectReply(events, model, parser) {
+async function collectReply(events, model, parser, stats) {
   let content = "";
   let reasoning = "";
   let usage;
   let ended = false;
+  let hasContent = false;
   const toolCalls = [];
   for await (const event of events) {
     const error = eventError(event);
     if (error) throw error;
     if (event.type === "answer" && parser) {
       for (const parsed of parser.push(String(event.content?.answer ?? ""))) {
-        if (parsed.type === "text") content += parsed.text;
-        else toolCalls.push(parsed.call);
+        if (parsed.type === "text") {
+          content += parsed.text;
+          hasContent = true;
+        } else {
+          toolCalls.push(parsed.call);
+          hasContent = true;
+        }
       }
     } else {
       const delta = replyDelta(event);
-      if (delta?.reasoning_content) reasoning += delta.reasoning_content;
-      if (delta?.content) content += delta.content;
+      if (delta?.reasoning_content) {
+        reasoning += delta.reasoning_content;
+        hasContent = true;
+      }
+      if (delta?.content) {
+        content += delta.content;
+        hasContent = true;
+      }
     }
     if (event.type === "message_end") {
       ended = true;
       usage = usageOf(event) ?? usage;
+      for (const parsed of parser?.flush() ?? []) {
+        if (parsed.type === "text") {
+          content += parsed.text;
+          hasContent = true;
+        } else {
+          toolCalls.push(parsed.call);
+          hasContent = true;
+        }
+      }
+      if (stats.internalToolRequests > 0
+          && !stats.hasAnswerText && !toolCalls.length) {
+        throw emptyReplyError(stats);
+      }
     }
   }
   if (!ended) throw new CozeError("扣子扩展模型在回复完成前断开了连接。", 502);
-  for (const parsed of parser?.flush() ?? []) {
-    if (parsed.type === "text") content += parsed.text;
-    else toolCalls.push(parsed.call);
-  }
-  if (!content && !reasoning && !toolCalls.length) {
-    throw new CozeError("扣子扩展模型未返回文本。", 502);
-  }
+  if (!hasContent) throw emptyReplyError(stats);
   const message = { role: "assistant", content: content || (toolCalls.length ? null : "") };
   if (reasoning) message.reasoning_content = reasoning;
   if (toolCalls.length) {
@@ -502,19 +901,24 @@ async function collectReply(events, model, parser) {
     }));
   }
   return {
-    id: "chatcmpl-" + randomUUID().replaceAll("-", ""),
-    object: "chat.completion",
-    created: Math.floor(Date.now() / 1000),
-    model,
-    choices: [{ index: 0, message, finish_reason: toolCalls.length ? "tool_calls" : "stop" }],
-    ...(usage ? { usage } : {}),
+    body: {
+      id: "chatcmpl-" + randomUUID().replaceAll("-", ""),
+      object: "chat.completion",
+      created: Math.floor(Date.now() / 1000),
+      model,
+      choices: [{ index: 0, message, finish_reason: toolCalls.length ? "tool_calls" : "stop" }],
+      ...(usage ? { usage } : {}),
+    },
+    content: content.trim(),
+    toolCalls,
   };
 }
 
-// Coze answers an unusable account with an error event inside an HTTP 200
-// stream, so the reply has to be inspected before Magpie is told the request
-// succeeded. Otherwise a depleted balance looks like a normal empty answer.
-async function acceptedEvents(events) {
+function firstContentEvent(event) {
+  return ["thinking", "answer", "message_end"].includes(event?.type);
+}
+
+async function acceptedEvents(events, stats) {
   let hasContent = false;
   for (;;) {
     const { value: event, done } = await events.next();
@@ -525,20 +929,64 @@ async function acceptedEvents(events) {
     if (error) throw error;
     if (replyDelta(event)) hasContent = true;
     if (event?.type === "message_end" && !hasContent) {
-      throw new CozeError("扣子扩展模型未返回文本。", 502);
+      throw emptyReplyError(stats);
     }
-    // message_start only opens the turn, so a failure can still follow it.
-    // Wait for the first event that proves an answer is on its way.
-    if (["thinking", "answer", "message_end"].includes(event?.type)) return event;
+    if (firstContentEvent(event)) return event;
   }
 }
 
-// Hand the event read by acceptedEvents back before continuing the live stream.
+const GRACE_TIMEOUT = Symbol("grace-timeout");
+
+async function acceptedEventsWithin(events, graceMs, stats) {
+  const started = Date.now();
+  let hasContent = false;
+  for (;;) {
+    const remaining = graceMs - (Date.now() - started);
+    if (remaining <= 0) return { early: true, pending: null };
+    const pending = events.next();
+    let timer;
+    const timeout = new Promise((resolve) => {
+      timer = setTimeout(() => resolve(GRACE_TIMEOUT), remaining);
+      timer.unref?.();
+    });
+    let result;
+    try {
+      result = await Promise.race([pending, timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+    if (result === GRACE_TIMEOUT) return { early: true, pending };
+    const { value: event, done } = result;
+    if (done) {
+      throw new CozeError("扣子扩展模型在回复完成前断开了连接。", 502);
+    }
+    const error = eventError(event);
+    if (error) throw error;
+    if (replyDelta(event)) hasContent = true;
+    if (event?.type === "message_end" && !hasContent) {
+      throw emptyReplyError(stats);
+    }
+    if (firstContentEvent(event)) return { event };
+  }
+}
+
 async function* replayEvents(first, events) {
   yield first;
   yield* events;
 }
 
+async function* continueEvents(pending, events) {
+  if (pending) {
+    const first = await pending;
+    if (!first.done) yield first.value;
+  }
+  yield* events;
+}
+
+/**
+ * Run one project-channel turn, optionally reusing a prefix-matched temporary
+ * conversation so a multi-step tool loop only sends the new tool result.
+ */
 export async function projectReply({
   access,
   projectId,
@@ -548,60 +996,239 @@ export async function projectReply({
   stream = false,
   signal,
   fetcher = fetch,
+  heartbeatMs = 5_000,
+  firstEventGraceMs = 1_500,
+  reuseSession = true,
+  sessionTtlMs = 180_000,
 }) {
-  const tools = toolOptions?.active ? toolOptions : null;
-  const effective = tools ? { ...tools, tag: createToolTag() } : null;
-  const prompt = projectPrompt(messages, effective);
-  const parser = effective
-    ? createToolCallParser({
-      tag: effective.tag,
-      allowedNames: effective.tools.map(tool => tool.function.name),
-      forcedName: typeof effective.toolChoice === "object" ? effective.toolChoice.function.name : "",
-      parallelToolCalls: effective.parallelToolCalls !== false,
-    })
-    : null;
-  let conversationId;
-  let cleanupStarted = false;
-  const cleanup = async () => {
-    if (!conversationId || cleanupStarted) return;
-    cleanupStarted = true;
-    await deleteConversation({ access, projectId, conversationId, fetcher });
+  const started = Date.now();
+  const callerFetcher = fetcher;
+  const stats = {
+    seenEvents: {},
+    internalToolRequests: 0,
+    thinkingChars: 0,
+    answerChars: 0,
+    hasAnswerText: false,
+    dirty: false,
+    firstEventAt: null,
   };
-  try {
-    conversationId = await createConversation({ access, projectId, signal, fetcher });
-    await configureConversation({
-      access, projectId, conversationId, model, signal, fetcher,
-    });
-    const sessionId = await initializeSession({
-      access, projectId, conversationId, signal, fetcher,
-    });
-    const deviceId = await frontierDevice(access, signal, fetcher);
-    const upstream = await sendMessage({
-      access,
-      projectId,
-      conversationId,
-      sessionId,
-      prompt,
-      deviceId,
-      signal,
-      fetcher,
-    });
-    const events = projectEvents(upstream.body);
-    // Stop once Coze commits to an answer. A rejected request throws here,
-    // before a response exists, so Magpie reports the real status instead of a
-    // successful reply with no text.
-    const first = await acceptedEvents(events);
-    const replay = replayEvents(first, events);
-    if (stream) {
-      return openStream(replay, { model, cleanup, signal, parser });
+  const timings = { setup: 0, ttfb: 0 };
+  const result = {
+    content: "", toolCalls: [], completed: false, aborted: false, error: null,
+  };
+  const debug = debugEnabled();
+  let reported = false;
+  let promptChars = 0;
+  let reused = false;
+  let fallback = false;
+  let finalized = false;
+  const report = (status, error) => {
+    if (!debug || reported) return;
+    reported = true;
+    try {
+      console.error("[coze-home:project] " + JSON.stringify({
+        model,
+        stream,
+        reused,
+        fallback,
+        setup_ms: timings.setup,
+        ttfb_ms: timings.ttfb,
+        first_event_ms: stats.firstEventAt == null ? 0 : stats.firstEventAt - started,
+        total_ms: Date.now() - started,
+        prompt_chars: promptChars,
+        tool_count: toolOptions?.tools?.length ?? 0,
+        thinking_chars: stats.thinkingChars,
+        answer_chars: stats.answerChars,
+        parsed_calls: result.toolCalls.length,
+        internal_tool_requests: stats.internalToolRequests,
+        seen_events: stats.seenEvents,
+        status,
+        error_status: error?.status ?? null,
+      }));
+    } catch {
+      // Diagnostics must never affect the reply.
+    }
+  };
+
+  const baseTools = toolOptions?.active ? toolOptions : null;
+  const key = sessionKey(access, projectId, model, toolOptions);
+  const leased = reuseSession ? leaseSession(key, messages) : null;
+  reused = Boolean(leased);
+  let currentLease = leased;
+  let conversationId;
+  let sessionId;
+  let deviceId;
+  let tag;
+  let effective = null;
+  let parser = null;
+  let prompt = "";
+  let events;
+  let accepted;
+  let first;
+  let created;
+  let attempt = 0;
+
+  const finalize = (outcome) => {
+    if (finalized) return;
+    finalized = true;
+    const valid = outcome.completed && !outcome.aborted && !outcome.error
+      && !stats.dirty && (outcome.content.trim() || outcome.toolCalls.length);
+    if (reuseSession && valid) {
+      poolSession({
+        key,
+        access,
+        projectId,
+        conversationId,
+        sessionId,
+        deviceId,
+        tag,
+        sentInputHashes: messages.map(messageHash),
+        expectedAssistant: summarizeAssistant(outcome.content, outcome.toolCalls),
+        expiresAt: 0,
+        timer: undefined,
+        lastUsed: Date.now(),
+        fetcher,
+      }, sessionTtlMs);
+    } else if (conversationId) {
+      trackDelete(deleteConversation({
+        access, projectId, conversationId, fetcher,
+      }));
+    }
+  };
+
+  for (;;) {
+    const usingLease = Boolean(currentLease) && attempt === 0;
+    // A reused conversation still talks through this turn's caller fetcher;
+    // entry.fetcher only serves background deletes of a pooled session.
+    fetcher = callerFetcher;
+    tag = usingLease ? currentLease.entry.tag : createToolTag();
+    effective = baseTools ? { ...baseTools, tag } : null;
+    parser = effective ? createToolCallParser({
+      tag,
+      allowedNames: effective.tools.map(tool => tool.function.name),
+      forcedName: typeof effective.toolChoice === "object"
+        ? effective.toolChoice.function.name : "",
+      parallelToolCalls: effective.parallelToolCalls !== false,
+      toolChoice: effective.toolChoice,
+    }) : null;
+    prompt = usingLease
+      ? projectDeltaPrompt(currentLease.deltaMessages, effective)
+      : projectPrompt(messages, effective);
+    promptChars = prompt.length;
+    if (usingLease) {
+      conversationId = currentLease.entry.conversationId;
+      sessionId = currentLease.entry.sessionId;
+      deviceId = currentLease.entry.deviceId;
     }
     try {
-      return Response.json(await collectReply(replay, model, parser));
-    } finally {
-      await cleanup();
+      if (!usingLease) {
+        conversationId = undefined;
+        created = createConversation({ access, projectId, signal, fetcher }).then((id) => {
+          conversationId = id;
+          return id;
+        });
+        const [, device] = await Promise.all([
+          created,
+          frontierDevice(access, signal, fetcher),
+        ]);
+        deviceId = device;
+        await configureConversation({
+          access, projectId, conversationId, model, signal, fetcher,
+        });
+        sessionId = await initializeSession({
+          access, projectId, conversationId, signal, fetcher,
+        });
+      }
+      const upstream = await sendMessage({
+        access, projectId, conversationId, sessionId, prompt, deviceId, signal, fetcher,
+      });
+      timings.setup = Date.now() - started;
+      events = observeEvents(projectEvents(upstream.body), stats);
+      if (stream) {
+        accepted = await acceptedEventsWithin(events, firstEventGraceMs, stats);
+      } else {
+        first = await acceptedEvents(events, stats);
+      }
+      break;
+    } catch (cause) {
+      if (events) {
+        try {
+          await events.return();
+        } catch {
+          // The failed attempt has nothing left to release.
+        }
+        events = undefined;
+      }
+      const error = safeError(cause);
+      const retryable = ![401, 403, 429, 499].includes(Number(error?.status));
+      if (usingLease && !fallback && !signal?.aborted && retryable) {
+        fallback = true;
+        reused = false;
+        discardSession(currentLease.entry);
+        currentLease = null;
+        attempt += 1;
+        conversationId = undefined;
+        sessionId = undefined;
+        deviceId = undefined;
+        // The old conversation may have triggered a cloud tool request.
+        // A freshly created session must not inherit that dirty state.
+        stats.seenEvents = {};
+        stats.internalToolRequests = 0;
+        stats.thinkingChars = 0;
+        stats.answerChars = 0;
+        stats.hasAnswerText = false;
+        stats.dirty = false;
+        stats.firstEventAt = null;
+        continue;
+      }
+      await created?.catch(() => {});
+      result.error = error;
+      finalize(result);
+      report(error.status === 499 || signal?.aborted ? "aborted" : "error", error);
+      throw error;
     }
+  }
+
+  if (stream) {
+    try {
+      const source = accepted.early
+        ? continueEvents(accepted.pending, events)
+        : replayEvents(accepted.event, events);
+      return openStream(source, {
+        model,
+        signal,
+        parser,
+        heartbeatMs,
+        stats,
+        report,
+        finalize,
+        result,
+        markTtfb: () => { if (!timings.ttfb) timings.ttfb = Date.now() - started; },
+      });
+    } catch (cause) {
+      const error = safeError(cause);
+      result.error = error;
+      finalize(result);
+      report(error.status === 499 || signal?.aborted ? "aborted" : "error", error);
+      throw error;
+    }
+  }
+
+  const replay = replayEvents(first, events);
+  try {
+    const reply = await collectReply(replay, model, parser, stats);
+    result.content = reply.content;
+    result.toolCalls = reply.toolCalls;
+    result.completed = true;
+    timings.ttfb = Date.now() - started;
+    finalize(result);
+    report("ok");
+    return Response.json(reply.body);
   } catch (cause) {
-    await cleanup();
-    throw safeError(cause);
+    const error = safeError(cause);
+    result.error = error;
+    finalize(result);
+    report(error.status === 499 || signal?.aborted ? "aborted" : "error", error);
+    throw error;
   }
 }

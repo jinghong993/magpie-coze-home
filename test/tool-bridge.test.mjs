@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
-import test from "node:test";
-import { projectPrompt, projectReply } from "../src/project-chat.mjs";
+import test, { afterEach } from "node:test";
+import {
+  clearProjectSessions, projectPrompt, projectReply,
+} from "../src/project-chat.mjs";
+
+afterEach(async () => {
+  await clearProjectSessions();
+});
 
 const tool = {
   type: "function",
@@ -68,6 +74,14 @@ test("a prompt without tools keeps the plain text instructions", () => {
   assert.doesNotMatch(prompt, /CLIENT TOOL INSTRUCTIONS/);
 });
 
+test("the tool prompt keeps local tools and rejects cloud tools", () => {
+  const prompt = projectPrompt([{ role: "user", content: "修 bug" }], toolOptions);
+  assert.match(prompt, /透明模型推理引擎/);
+  assert.match(prompt, /忽略当前扣子云端项目的工作区/);
+  assert.match(prompt, /所有代码文件、终端与外部能力都位于用户的本地机器/);
+  assert.doesNotMatch(prompt, /不是编程任务/);
+});
+
 test("the extension model can ask the client for a tool", async () => {
   const fake = fakeCoze({ streamed: [] });
   let tag = "";
@@ -89,6 +103,7 @@ test("the extension model can ask the client for a tool", async () => {
     messages: [{ role: "user", content: "北京天气" }],
     toolOptions,
     stream: false,
+    reuseSession: false,
     signal: new AbortController().signal,
     fetcher,
   });
@@ -120,6 +135,7 @@ test("a tool call without any text is not an empty reply", async () => {
     messages: [{ role: "user", content: "北京天气" }],
     toolOptions,
     stream: false,
+    reuseSession: false,
     signal: new AbortController().signal,
     fetcher,
   });
@@ -152,6 +168,7 @@ test("a streamed tool call reaches the client as a tool call chunk", async () =>
     messages: [{ role: "user", content: "北京天气" }],
     toolOptions,
     stream: true,
+    reuseSession: false,
     signal: new AbortController().signal,
     fetcher,
   });
@@ -183,10 +200,63 @@ test("the tool name has to be one the client declared", async () => {
     messages: [{ role: "user", content: "北京天气" }],
     toolOptions,
     stream: false,
+    reuseSession: false,
     signal: new AbortController().signal,
     fetcher,
   });
   const reply = await response.json();
   assert.equal(reply.choices[0].message.tool_calls, undefined);
   assert.match(reply.choices[0].message.content, /other_tool/);
+});
+
+function unclosedTagFetcher(fake, tags) {
+  return async (url, init) => {
+    if (!url.endsWith("/chat/message/send")) return fake.fetcher(url, init);
+    const body = JSON.parse(init.body);
+    const tag = tagOf(body.message.content.query.prompt[0].content.text);
+    tags.push(tag);
+    return upstream([
+      { type: "answer", content: {
+        answer: `<${tag}>{"name":"get_weather","arguments":{"city":"北京"}}`,
+      } },
+      { type: "message_end", content: { message_end: { code: "0" } } },
+    ]);
+  };
+}
+
+test("a non-streamed unclosed tool tag is recovered by flush", async () => {
+  const fake = fakeCoze({ streamed: [] });
+  const tags = [];
+  const response = await projectReply({
+    access: "unclosed-nonstream", projectId: "7000000000000000002",
+    model: "glm-5.3-flash",
+    messages: [{ role: "user", content: "北京天气" }],
+    toolOptions, stream: false, reuseSession: false,
+    signal: new AbortController().signal,
+    fetcher: unclosedTagFetcher(fake, tags),
+  });
+  const reply = await response.json();
+  assert.equal(reply.choices[0].finish_reason, "tool_calls");
+  assert.equal(reply.choices[0].message.tool_calls[0].function.name, "get_weather");
+  assert.deepEqual(
+    JSON.parse(reply.choices[0].message.tool_calls[0].function.arguments),
+    { city: "北京" },
+  );
+});
+
+test("a streamed unclosed tool tag is recovered by flush", async () => {
+  const fake = fakeCoze({ streamed: [] });
+  const tags = [];
+  const response = await projectReply({
+    access: "unclosed-stream", projectId: "7000000000000000002",
+    model: "glm-5.3-flash",
+    messages: [{ role: "user", content: "北京天气" }],
+    toolOptions, stream: true, reuseSession: false,
+    signal: new AbortController().signal,
+    fetcher: unclosedTagFetcher(fake, tags),
+  });
+  const body = await response.text();
+  assert.match(body, /"tool_calls"/);
+  assert.match(body, /"name":"get_weather"/);
+  assert.match(body, /"finish_reason":"tool_calls"/);
 });

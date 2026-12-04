@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { directReply } from "../src/home.mjs";
 import { inference, readInferenceModels } from "../src/inference.mjs";
 import {
-  directModels, resolveProject, resolveProjectScope, routeOfModel,
+  directModels, resolveProject, resolveProjectScope, routeOfModel, upstreamModelId,
 } from "../src/models.mjs";
 
 const signal = new AbortController().signal;
@@ -256,4 +257,165 @@ test("non-streaming accepts data:[DONE] without a finish reason", async () => {
     ),
   });
   assert.equal((await response.json()).choices[0].message.content, "ok");
+});
+
+const nativeCatalog = () => async (url) => {
+  if (url.endsWith("/get_vibe_project")) {
+    return Response.json({ code: 0, data: { project_info: {
+      project_type: 9, space_id: "7000000000000000009", project_id: 123,
+    } } });
+  }
+  if (url.endsWith("/v1/api/project/model_list")) {
+    return Response.json({ code: 0, model_list: [
+      projectRow("seed-2.1-turbo-paid", "Doubao-Seed-2.1-turbo"),
+      projectRow("doubao-seed-2-0-pro-260215", "Doubao-Seed-2.0-pro"),
+    ] });
+  }
+  return Response.json({ code: 0, data: { model_info_list: [
+    row("doubao-seed-2-1-turbo-260628", "Doubao-Seed-2.1-turbo"),
+    row("doubao-seed-2-0-pro-260215", "Doubao-Seed-2.0-pro"),
+  ] } });
+};
+
+test("native integration models upgrade the route and keep their project alias", async () => {
+  const models = await directModels("alias-access", signal, {
+    projectId: "123", fetcher: nativeCatalog(),
+  });
+  assert.deepEqual([...models.keys()], ["seed-2.1-turbo-paid", "doubao-seed-2-0-pro-260215"]);
+  assert.equal(routeOfModel("seed-2.1-turbo-paid"), "integration");
+  assert.equal(routeOfModel("doubao-seed-2-0-pro-260215"), "integration");
+  assert.equal(upstreamModelId("seed-2.1-turbo-paid"), "doubao-seed-2-1-turbo-260628");
+  assert.equal(upstreamModelId("doubao-seed-2-0-pro-260215"), "doubao-seed-2-0-pro-260215");
+  assert.equal(models.get("seed-2.1-turbo-paid").name, "Doubao-Seed-2.1-turbo");
+  assert.match(models.get("seed-2.1-turbo-paid").description, /原生工具调用通道/);
+});
+
+test("direct replies call the aliased upstream model but echo the client model", async () => {
+  await directModels("reply-access", signal, { projectId: "123", fetcher: nativeCatalog() });
+  const sent = [];
+  const invoke = ({ access, projectId, body, signal: innerSignal }) => inference({
+    access, projectId, body, signal: innerSignal,
+    fetcher: async (_url, init) => {
+      sent.push(JSON.parse(init.body));
+      return new Response(
+        'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'
+        + "data: [DONE]\n\n",
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    },
+  });
+  const response = await directReply({
+    access: "reply-access",
+    body: {
+      model: "seed-2.1-turbo-paid",
+      stream: false,
+      messages: [{ role: "user", content: "hi" }],
+    },
+    signal,
+    project: async () => "123",
+    invoke,
+  });
+  const data = await response.json();
+  assert.equal(sent[0].model, "doubao-seed-2-1-turbo-260628");
+  assert.equal(sent[0].responseModel, undefined);
+  assert.equal(data.model, "seed-2.1-turbo-paid");
+  assert.equal(data.choices[0].message.content, "ok");
+});
+
+test("a missing project is invalidated and the next candidate is used", async () => {
+  delete process.env.COZE_PROJECT_ID;
+  const list = [
+    { id: "700000000000101", name: "gone", type: "web" },
+    { id: "700000000000102", name: "good", type: "web" },
+  ];
+  const scopes = [];
+  const fetcher = async (url, init) => {
+    if (url.endsWith("/get_vibe_project")) {
+      const body = JSON.parse(init.body);
+      scopes.push(body.project_id);
+      if (body.project_id === 700000000000101) {
+        return Response.json({ code: 404, msg: "项目不存在" }, { status: 404 });
+      }
+      return Response.json({ code: 0, data: { project_info: {
+        project_type: 9, space_id: "7000000000000000009", project_id: body.project_id,
+      } } });
+    }
+    if (url.endsWith("/v1/api/project/model_list")) {
+      return Response.json({ code: 0, model_list: [projectRow("m1", "Model 1")] });
+    }
+    return Response.json({ code: 0, data: { model_info_list: [] } });
+  };
+  const models = await directModels("missing-access", signal, {
+    listProjects: async () => list, fetcher,
+  });
+  assert.deepEqual([...models.keys()], ["m1"]);
+  assert.deepEqual(scopes, [700000000000101, 700000000000102]);
+  assert.equal(await resolveProject("missing-access", signal, {
+    listProjects: async () => list,
+  }), "700000000000102");
+});
+
+test("a project-not-found scope error clears the cached project", async () => {
+  delete process.env.COZE_PROJECT_ID;
+  let listCalls = 0;
+  const listProjects = async () => {
+    listCalls += 1;
+    return [{ id: "7000000000000000201", name: "gone", type: "web" }];
+  };
+  assert.equal(await resolveProject("scope-invalidate", signal, { listProjects }),
+    "7000000000000000201");
+  assert.equal(listCalls, 1);
+  await assert.rejects(resolveProjectScope("scope-invalidate", "7000000000000000201", signal, {
+    fetcher: async () => Response.json({ code: 404, msg: "项目不存在" }, { status: 404 }),
+  }), { status: 404 });
+  assert.equal(await resolveProject("scope-invalidate", signal, { listProjects }),
+    "7000000000000000201");
+  assert.equal(listCalls, 2);
+});
+
+const integrationShards = [
+  { choices: [{ delta: { role: "assistant", tool_calls: [{
+    index: 0, id: "call_1", type: "function",
+    function: { name: "get_weather", arguments: "" },
+  }] }, finish_reason: null }] },
+  { choices: [{ delta: { tool_calls: [{
+    index: 0, id: "", type: "", function: { name: "", arguments: '{"city":' },
+  }] }, finish_reason: null }] },
+  { choices: [{ delta: { tool_calls: [{
+    index: 0, id: "", type: "", function: { name: "", arguments: '"北京"}' },
+  }] }, finish_reason: "tool_calls" }] },
+];
+
+test("native integration tool-call shards merge in a non-streaming reply", async () => {
+  const response = await inference({ access: "a", projectId: "p", signal,
+    body: { model: "m", stream: false, messages: [{ role: "user", content: "天气" }] },
+    fetcher: async () => new Response(
+      integrationShards.map(item => "data: " + JSON.stringify(item) + "\n\n").join("")
+      + "data: [DONE]\n\n",
+      { headers: { "content-type": "text/event-stream" } },
+    ),
+  });
+  const data = await response.json();
+  const call = data.choices[0].message.tool_calls[0];
+  assert.equal(call.id, "call_1");
+  assert.equal(call.type, "function");
+  assert.equal(call.function.name, "get_weather");
+  assert.deepEqual(JSON.parse(call.function.arguments), { city: "北京" });
+  assert.equal(data.choices[0].finish_reason, "tool_calls");
+});
+
+test("native integration tool-call shards pass through a stream unchanged", async () => {
+  const response = await inference({ access: "a", projectId: "p", signal,
+    body: { model: "m", stream: true, messages: [{ role: "user", content: "天气" }] },
+    fetcher: async () => new Response(
+      integrationShards.map(item => "data: " + JSON.stringify(item) + "\n\n").join("")
+      + "data: [DONE]\n\n",
+      { headers: { "content-type": "text/event-stream" } },
+    ),
+  });
+  const text = await response.text();
+  assert.match(text, /"id":"call_1"/);
+  assert.match(text, /"name":"get_weather"/);
+  assert.match(text, /"type":""/);
+  assert.match(text, /data: \[DONE\]/);
 });
