@@ -1,7 +1,7 @@
 import { CozeError } from "./cli.mjs";
 import { inference } from "./inference.mjs";
 import {
-  directModels, modelRoutes, resolveProject, routeOfModel, upstreamModelId,
+  directModels, isNativeOnly, modelRoutes, resolveProject, routeOfModel, upstreamModelId,
 } from "./models.mjs";
 import { projectReply } from "./project-chat.mjs";
 import { normalizeTools } from "./tool-protocol.mjs";
@@ -151,7 +151,15 @@ export async function directReply({
       if (error?.status === 401) throw error;
     }
   }
-  if (route(body.model) === "project") {
+  const modelRoute = route(body.model);
+  if (modelRoute === "project" && isNativeOnly()) {
+    throw new CozeError(
+      `当前已启用 COZE_NATIVE_ONLY（仅原生模型模式），模型 ${body.model} 属于云端桥接通道，`
+      + "无法在当前模式下使用。请切换到原生工具调用通道模型，或取消 COZE_NATIVE_ONLY。",
+      400,
+    );
+  }
+  if (modelRoute === "project") {
     return extended({
       access,
       projectId,

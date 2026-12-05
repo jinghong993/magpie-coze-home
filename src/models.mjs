@@ -13,13 +13,21 @@ export function upstreamModelId(id) {
   return modelAliases.get(id) ?? id;
 }
 
+function projectCacheKey(access, orgId, spaceId) {
+  return `${access}\0${orgId}\0${spaceId}`;
+}
+
 function invalidateProjectCache(access) {
-  projectCache.delete(access);
+  const prefix = `${access}\0`;
+  for (const key of [...projectCache.keys()]) {
+    if (key.startsWith(prefix)) projectCache.delete(key);
+  }
   scopeCache.delete(access);
 }
 
 function isProjectMissing(error) {
   return Number(error?.status) === 404
+    || ["230000006", "E3001"].includes(String(error?.code ?? ""))
     || /项目不存在|project not found|invalid project/i.test(String(error?.message || ""));
 }
 
@@ -29,15 +37,42 @@ const autoCreate = () => /^(1|true|yes)$/i.test(String(process.env.COZE_AUTO_CRE
 
 // Some accounts only work well on the native tool-call channel, so
 // COZE_NATIVE_ONLY=1 hides every model that would use the project bridge.
-const nativeOnly = () => /^(1|true|yes)$/i.test(String(process.env.COZE_NATIVE_ONLY || ""));
+export const isNativeOnly = () => /^(1|true|yes)$/i.test(String(process.env.COZE_NATIVE_ONLY || ""));
+
+// An enterprise organization or space narrows where projects are discovered.
+function configuredOrgId() {
+  const value = String(process.env.COZE_ORG_ID || "").trim();
+  if (value && !/^\d+$/.test(value)) {
+    throw new CozeError("COZE_ORG_ID 需要是扣子企业组织 ID。", 400);
+  }
+  return value;
+}
+
+function configuredSpaceId() {
+  const value = String(process.env.COZE_SPACE_ID || "").trim();
+  if (value && !/^\d+$/.test(value)) {
+    throw new CozeError("COZE_SPACE_ID 需要是扣子空间 ID。", 400);
+  }
+  return value;
+}
+
+function scopeCliArgs(orgId, spaceId) {
+  const args = [];
+  if (orgId) args.push("--org-id", orgId);
+  if (spaceId) args.push("--space-id", spaceId);
+  return args;
+}
 
 function failure(payload, status, fallback) {
-  return cozeFailure({
+  const error = cozeFailure({
     code: payload?.code ?? payload?.error?.code,
     message: redact(payload?.msg ?? payload?.message ?? payload?.error?.message),
     status,
     fallback,
   });
+  const code = payload?.code ?? payload?.error?.code;
+  if (code !== undefined && code !== null) error.code = String(code);
+  return error;
 }
 
 async function readJson(response) {
@@ -133,7 +168,10 @@ export async function resolveProject(access, signal, { listProjects, cli = withC
     if (!/^\d+$/.test(configured)) throw new CozeError("COZE_PROJECT_ID 需要是扣子编程项目 ID。", 400);
     return configured;
   }
-  const cached = projectCache.get(access);
+  const orgId = configuredOrgId();
+  const spaceId = configuredSpaceId();
+  const cacheKey = projectCacheKey(access, orgId, spaceId);
+  const cached = projectCache.get(cacheKey);
   if (cached?.expires > Date.now()) return cached.value;
   let id = await existingProject(access, signal, { listProjects, cli });
   if (!id && autoCreate()) id = await createdProject(access, signal, { cli });
@@ -145,20 +183,22 @@ export async function resolveProject(access, signal, { listProjects, cli = withC
       409,
     );
   }
-  projectCache.set(access, { value: id, expires: Date.now() + 5 * 60_000 });
+  projectCache.set(cacheKey, { value: id, expires: Date.now() + 5 * 60_000 });
   if (projectCache.size > 16) projectCache.delete(projectCache.keys().next().value);
   return id;
 }
 
-export async function candidateProjects(access, signal, { listProjects, cli = withCli } = {}) {
-  const list = listProjects
-    ? await listProjects(access, signal)
-    : await cli(access, run => run([
-      "code", "project", "list", "--size", "20", "--order-by", "0", "--order-type", "0",
-    ], { signal }));
-  const rows = Array.isArray(list)
-    ? list
-    : [list?.projects, list?.items, list?.project_list, list?.list].find(Array.isArray) ?? [];
+function extractRows(list) {
+  if (Array.isArray(list)) return list;
+  return [
+    list?.projects, list?.items, list?.project_list, list?.list,
+    list?.spaces, list?.space_list,
+    list?.organizations, list?.organization_list, list?.orgs,
+  ].find(Array.isArray) ?? [];
+}
+
+function extractCodingProjectIds(list) {
+  const rows = extractRows(list);
   const valid = rows.filter(row =>
     /^\d+$/.test(String(row?.id ?? row?.project_id ?? ""))
   );
@@ -174,15 +214,97 @@ export async function candidateProjects(access, signal, { listProjects, cli = wi
     .map(row => String(row.id ?? row.project_id));
 }
 
+export async function candidateProjects(access, signal, { listProjects, cli = withCli } = {}) {
+  if (listProjects) return extractCodingProjectIds(await listProjects(access, signal));
+  const orgId = configuredOrgId();
+  const spaceId = configuredSpaceId();
+  const listProjectsIn = (targetOrgId, targetSpaceId) => cli(access, run => run([
+    "code", "project", "list",
+    ...scopeCliArgs(targetOrgId, targetSpaceId),
+    "--size", "20", "--order-by", "0", "--order-type", "0",
+  ], { signal }));
+  const listSpaces = (targetOrgId) => cli(access, run => run([
+    "space", "list", ...(targetOrgId ? ["--org-id", targetOrgId] : []),
+  ], { signal }));
+  const listOrganizations = () => cli(access, run => run(["organization", "list"], { signal }));
+
+  // The configured space is authoritative: it is used alone and a failure is
+  // reported instead of silently scanning unrelated spaces.
+  let primary = [];
+  try {
+    primary = extractCodingProjectIds(await listProjectsIn(orgId, spaceId));
+  } catch (error) {
+    if (Number(error?.status) === 401) throw error;
+    if (spaceId) throw error;
+  }
+  if (spaceId) return primary;
+  if (primary.length) return primary;
+
+  // The personal space is empty, so enterprise organizations and their
+  // spaces are scanned once each. A single unavailable space is skipped.
+  const targets = [];
+  const seenSpaces = new Set();
+  const addTarget = (targetOrgId, targetSpaceId) => {
+    const id = String(targetSpaceId ?? "");
+    if (!/^\d+$/.test(id) || seenSpaces.has(id) || targets.length >= 10) return;
+    seenSpaces.add(id);
+    targets.push({ orgId: targetOrgId, spaceId: id });
+  };
+  try {
+    for (const row of extractRows(await listSpaces(orgId))) {
+      addTarget(orgId, row?.id ?? row?.space_id);
+    }
+  } catch (error) {
+    if (Number(error?.status) === 401) throw error;
+  }
+  if (!orgId) {
+    let organizations = [];
+    try {
+      organizations = extractRows(await listOrganizations())
+        .map(row => String(row?.id ?? row?.org_id ?? ""))
+        .filter(id => /^\d+$/.test(id))
+        .slice(0, 5);
+    } catch (error) {
+      if (Number(error?.status) === 401) throw error;
+    }
+    for (const candidateOrgId of organizations) {
+      try {
+        for (const row of extractRows(await listSpaces(candidateOrgId))) {
+          addTarget(candidateOrgId, row?.id ?? row?.space_id);
+        }
+      } catch (error) {
+        if (Number(error?.status) === 401) throw error;
+      }
+    }
+  }
+  const found = [];
+  const seenProjects = new Set();
+  for (const target of targets) {
+    try {
+      for (const id of extractCodingProjectIds(
+        await listProjectsIn(target.orgId, target.spaceId),
+      )) {
+        if (seenProjects.has(id)) continue;
+        seenProjects.add(id);
+        found.push(id);
+      }
+    } catch (error) {
+      if (Number(error?.status) === 401) throw error;
+    }
+  }
+  return found;
+}
+
 async function existingProject(access, signal, options) {
   const [first] = await candidateProjects(access, signal, options);
   return first ?? "";
 }
 
 async function createdProject(access, signal, { cli }) {
+  const scopeArgs = scopeCliArgs(configuredOrgId(), configuredSpaceId());
   const row = await cli(access, run => run([
-    "code", "project", "create", "--message", "Magpie 模型推理", "--type", "general",
-    "--chat-mode", "ask",
+    "code", "project", "create", ...scopeArgs,
+    "--message", "Magpie 模型推理", "--type", "general", "--chat-mode", "ask",
   ], { signal }));
   const id = String(row?.id ?? row?.project_id ?? row?.project?.id ?? "");
   if (!/^\d+$/.test(id)) throw new CozeError("扣子没有返回新建编程项目的 ID。", 502);
@@ -279,14 +401,30 @@ export async function readProjectModels({
 // Resolve the authorization project for one catalog read. An explicit option
 // or COZE_PROJECT_ID is honored as-is; otherwise a stale cached project that
 // upstream reports as missing is dropped and the next coding project is tried.
+async function explicitScope(access, projectId, signal, options) {
+  try {
+    return await resolveProjectScope(access, projectId, signal, options);
+  } catch (error) {
+    if (!isProjectMissing(error)) throw error;
+    throw new CozeError(
+      `指定的 COZE_PROJECT_ID（${projectId}）无法被当前扣子编程接口识别`
+      + "（可能是空间 ID，或新版扣子编程页项目暂不支持旧接口）。"
+      + "请运行 coze code project list 获取兼容的项目 ID，"
+      + "或清除 COZE_PROJECT_ID 让插件自动发现，"
+      + "也可设置 COZE_AUTO_CREATE_PROJECT=1 自动创建。",
+      404,
+    );
+  }
+}
+
 async function directScope(access, signal, options) {
   if (options.projectId) {
     const projectId = String(options.projectId);
-    return { projectId, scope: await resolveProjectScope(access, projectId, signal, options) };
+    return { projectId, scope: await explicitScope(access, projectId, signal, options) };
   }
   const configured = String(process.env.COZE_PROJECT_ID || "").trim();
   if (configured) {
-    return { projectId: configured, scope: await resolveProjectScope(access, configured, signal, options) };
+    return { projectId: configured, scope: await explicitScope(access, configured, signal, options) };
   }
   const projectId = await resolveProject(access, signal, options);
   try {
@@ -299,7 +437,10 @@ async function directScope(access, signal, options) {
       if (id === projectId) continue;
       try {
         const scope = await resolveProjectScope(access, id, signal, options);
-        projectCache.set(access, { value: id, expires: Date.now() + 5 * 60_000 });
+        projectCache.set(
+          projectCacheKey(access, configuredOrgId(), configuredSpaceId()),
+          { value: id, expires: Date.now() + 5 * 60_000 },
+        );
         if (projectCache.size > 16) projectCache.delete(projectCache.keys().next().value);
         return { projectId: id, scope };
       } catch (next) {
@@ -371,7 +512,7 @@ export async function directModels(access, signal, options = {}) {
   const catalog = new Map();
   for (const [id, choice] of choices) {
     const route = routeRows.get(id) ?? "project";
-    if (nativeOnly() && route !== "integration") continue;
+    if (isNativeOnly() && route !== "integration") continue;
     catalog.set(id, channelChoice(choice, route));
     modelRoutes.set(id, route);
     if (aliasRows.has(id)) modelAliases.set(id, aliasRows.get(id));

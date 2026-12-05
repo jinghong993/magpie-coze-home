@@ -3,7 +3,8 @@ import test from "node:test";
 import { directReply } from "../src/home.mjs";
 import { inference, readInferenceModels } from "../src/inference.mjs";
 import {
-  directModels, resolveProject, resolveProjectScope, routeOfModel, upstreamModelId,
+  candidateProjects, directModels, resolveProject, resolveProjectScope, routeOfModel,
+  upstreamModelId,
 } from "../src/models.mjs";
 
 const signal = new AbortController().signal;
@@ -460,4 +461,209 @@ test("native integration tool-call shards pass through a stream unchanged", asyn
   assert.match(text, /"name":"get_weather"/);
   assert.match(text, /"type":""/);
   assert.match(text, /data: \[DONE\]/);
+});
+
+test("COZE_ORG_ID and COZE_SPACE_ID are forwarded to list and create", async () => {
+  const previous = {
+    org: process.env.COZE_ORG_ID,
+    space: process.env.COZE_SPACE_ID,
+    auto: process.env.COZE_AUTO_CREATE_PROJECT,
+  };
+  const calls = [];
+  const cli = async (_access, fn) => fn((args) => {
+    calls.push(args.join(" "));
+    if (args.includes("create")) return { project: { id: "7000000000000000077" } };
+    if (args.includes("list") && args.includes("project")) {
+      return { projects: [{ id: "7000000000000000002", type: "web" }] };
+    }
+    return {};
+  });
+  try {
+    delete process.env.COZE_AUTO_CREATE_PROJECT;
+    process.env.COZE_ORG_ID = "7000000000000000301";
+    process.env.COZE_SPACE_ID = "7000000000000000302";
+    assert.deepEqual(
+      await candidateProjects("org-space-list", signal, { cli }),
+      ["7000000000000000002"],
+    );
+    assert.equal(calls[0],
+      "code project list --org-id 7000000000000000301 --space-id 7000000000000000302"
+      + " --size 20 --order-by 0 --order-type 0");
+
+    process.env.COZE_AUTO_CREATE_PROJECT = "1";
+    assert.equal(
+      await resolveProject("org-space-create", signal, {
+        listProjects: async () => [],
+        cli,
+      }),
+      "7000000000000000077",
+    );
+    assert.ok(calls.some(call => call.startsWith("code project create")
+      && call.includes("--org-id 7000000000000000301")
+      && call.includes("--space-id 7000000000000000302")));
+  } finally {
+    if (previous.org === undefined) delete process.env.COZE_ORG_ID;
+    else process.env.COZE_ORG_ID = previous.org;
+    if (previous.space === undefined) delete process.env.COZE_SPACE_ID;
+    else process.env.COZE_SPACE_ID = previous.space;
+    if (previous.auto === undefined) delete process.env.COZE_AUTO_CREATE_PROJECT;
+    else process.env.COZE_AUTO_CREATE_PROJECT = previous.auto;
+  }
+});
+
+test("an invalid COZE_ORG_ID or COZE_SPACE_ID is refused", async () => {
+  const previous = {
+    org: process.env.COZE_ORG_ID,
+    space: process.env.COZE_SPACE_ID,
+  };
+  const cli = async () => ({ projects: [] });
+  try {
+    process.env.COZE_ORG_ID = "not-a-number";
+    await assert.rejects(candidateProjects("bad-org", signal, { cli }), {
+      status: 400,
+      message: /COZE_ORG_ID/,
+    });
+    delete process.env.COZE_ORG_ID;
+    process.env.COZE_SPACE_ID = "not-a-number";
+    await assert.rejects(candidateProjects("bad-space", signal, { cli }), {
+      status: 400,
+      message: /COZE_SPACE_ID/,
+    });
+  } finally {
+    if (previous.org === undefined) delete process.env.COZE_ORG_ID;
+    else process.env.COZE_ORG_ID = previous.org;
+    if (previous.space === undefined) delete process.env.COZE_SPACE_ID;
+    else process.env.COZE_SPACE_ID = previous.space;
+  }
+});
+
+test("switching organization or space does not reuse the old project cache", async () => {
+  const previous = {
+    org: process.env.COZE_ORG_ID,
+    space: process.env.COZE_SPACE_ID,
+  };
+  try {
+    delete process.env.COZE_ORG_ID;
+    process.env.COZE_SPACE_ID = "7000000000000000601";
+    assert.equal(await resolveProject("scope-cache", signal, {
+      listProjects: async () => [{ id: "7000000000000000602", type: "web" }],
+    }), "7000000000000000602");
+    process.env.COZE_SPACE_ID = "7000000000000000603";
+    assert.equal(await resolveProject("scope-cache", signal, {
+      listProjects: async () => [{ id: "7000000000000000604", type: "web" }],
+    }), "7000000000000000604");
+  } finally {
+    if (previous.org === undefined) delete process.env.COZE_ORG_ID;
+    else process.env.COZE_ORG_ID = previous.org;
+    if (previous.space === undefined) delete process.env.COZE_SPACE_ID;
+    else process.env.COZE_SPACE_ID = previous.space;
+  }
+});
+
+test("an empty personal space scans enterprise organizations and spaces", async () => {
+  const previous = {
+    org: process.env.COZE_ORG_ID,
+    space: process.env.COZE_SPACE_ID,
+  };
+  const calls = [];
+  const cli = async (_access, fn) => fn((args) => {
+    const text = args.join(" ");
+    calls.push(text);
+    if (text === "organization list") {
+      return { organizations: [{ id: "7000000000000000401" }] };
+    }
+    if (text === "space list") return { spaces: [] };
+    if (text === "space list --org-id 7000000000000000401") {
+      return { spaces: [{ id: "7000000000000000402" }] };
+    }
+    if (text.startsWith("code project list")
+        && text.includes("--space-id 7000000000000000402")) {
+      return { projects: [{ id: "7000000000000000403", type: "web" }] };
+    }
+    if (text.startsWith("code project list")) return { projects: [] };
+    return {};
+  });
+  try {
+    delete process.env.COZE_ORG_ID;
+    delete process.env.COZE_SPACE_ID;
+    assert.deepEqual(await candidateProjects("org-scan", signal, { cli }),
+      ["7000000000000000403"]);
+    assert.ok(calls.includes("organization list"));
+    assert.ok(calls.includes("space list --org-id 7000000000000000401"));
+    assert.ok(calls.some(call => call.includes("--org-id 7000000000000000401")
+      && call.includes("--space-id 7000000000000000402")));
+  } finally {
+    if (previous.org === undefined) delete process.env.COZE_ORG_ID;
+    else process.env.COZE_ORG_ID = previous.org;
+    if (previous.space === undefined) delete process.env.COZE_SPACE_ID;
+    else process.env.COZE_SPACE_ID = previous.space;
+  }
+});
+
+test("an explicit COZE_PROJECT_ID that upstream cannot see gets a clear 404", async () => {
+  const previous = process.env.COZE_PROJECT_ID;
+  const fetcher = async (url) => url.endsWith("/get_vibe_project")
+    ? Response.json({ code: 230000006, msg: "项目不存在" })
+    : Response.json({ code: 0 });
+  try {
+    process.env.COZE_PROJECT_ID = "7000000000000000501";
+    await assert.rejects(directModels("explicit-missing", signal, { fetcher }), error => {
+      assert.equal(error.status, 404);
+      assert.match(error.message, /coze code project list/);
+      assert.match(error.message, /COZE_AUTO_CREATE_PROJECT/);
+      assert.match(error.message, /7000000000000000501/);
+      return true;
+    });
+    delete process.env.COZE_PROJECT_ID;
+    await assert.rejects(directModels("explicit-option-missing", signal, {
+      projectId: "7000000000000000502", fetcher,
+    }), { status: 404 });
+  } finally {
+    if (previous === undefined) delete process.env.COZE_PROJECT_ID;
+    else process.env.COZE_PROJECT_ID = previous;
+  }
+});
+
+test("COZE_NATIVE_ONLY rejects a project model at the reply entry", async () => {
+  await directModels("native-only-entry", signal, {
+    projectId: "123", fetcher: mixedCatalog(),
+  });
+  const previous = process.env.COZE_NATIVE_ONLY;
+  process.env.COZE_NATIVE_ONLY = "1";
+  try {
+    let extendedCalls = 0;
+    let invokeCalls = 0;
+    const base = {
+      access: "native-only-entry",
+      signal,
+      project: async () => "123",
+      invoke: async () => { invokeCalls += 1; return Response.json({}); },
+      extended: async () => { extendedCalls += 1; return Response.json({}); },
+    };
+    await assert.rejects(directReply({
+      ...base,
+      body: {
+        model: "glm-5.3-flash", stream: false,
+        messages: [{ role: "user", content: "hi" }],
+      },
+    }), error => {
+      assert.equal(error.status, 400);
+      assert.match(error.message, /COZE_NATIVE_ONLY/);
+      assert.match(error.message, /云端桥接通道/);
+      return true;
+    });
+    assert.equal(extendedCalls, 0);
+    await directReply({
+      ...base,
+      body: {
+        model: "seed-2.1-turbo-paid", stream: false,
+        messages: [{ role: "user", content: "hi" }],
+      },
+    });
+    assert.equal(invokeCalls, 1);
+    assert.equal(extendedCalls, 0);
+  } finally {
+    if (previous === undefined) delete process.env.COZE_NATIVE_ONLY;
+    else process.env.COZE_NATIVE_ONLY = previous;
+  }
 });

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test, { afterEach } from "node:test";
 import {
-  clearProjectSessions, projectPrompt, projectReply,
+  clearProjectSessions, projectDeltaPrompt, projectPrompt, projectReply,
+  resolveChatMode, resolveCloudToolGraceMs,
 } from "../src/project-chat.mjs";
 
 afterEach(async () => {
@@ -1237,4 +1238,246 @@ test("completed replies detach their abort listener from a shared signal", async
   });
   await streamResponse.text();
   assert.equal(activeListeners, 0);
+});
+
+test("COZE_CHAT_MODE maps names and numbers to the ConversationMode values", () => {
+  const previous = process.env.COZE_CHAT_MODE;
+  try {
+    delete process.env.COZE_CHAT_MODE;
+    assert.deepEqual(resolveChatMode(), { name: "ask", value: 1 });
+    for (const [input, value, name] of [
+      ["ask", 1, "ask"],
+      ["ASK", 1, "ask"],
+      ["agent", 0, "agent"],
+      ["dangerous_confirm", 2, "dangerous_confirm"],
+      ["plan", 4, "plan"],
+      ["0", 0, "agent"],
+      ["1", 1, "ask"],
+      ["2", 2, "dangerous_confirm"],
+      ["4", 4, "plan"],
+      [0, 0, "agent"],
+      [4, 4, "plan"],
+    ]) {
+      assert.deepEqual(resolveChatMode(input), { name, value }, `override ${input}`);
+      process.env.COZE_CHAT_MODE = String(input);
+      assert.deepEqual(resolveChatMode(), { name, value }, `env ${input}`);
+    }
+    process.env.COZE_CHAT_MODE = "agent";
+    assert.deepEqual(resolveChatMode("plan"), { name: "plan", value: 4 });
+    assert.throws(() => resolveChatMode("sometimes"), {
+      status: 400,
+      message: /ask、agent、dangerous_confirm、plan/,
+    });
+    process.env.COZE_CHAT_MODE = "nope";
+    assert.throws(() => resolveChatMode(), { status: 400 });
+  } finally {
+    if (previous === undefined) delete process.env.COZE_CHAT_MODE;
+    else process.env.COZE_CHAT_MODE = previous;
+  }
+});
+
+test("the resolved chat mode reaches update_setting and sendMessage", async () => {
+  const fake = scriptedCoze({ projectTools: "error", sends: [answerEvents] });
+  await projectReply({
+    access: "chat-mode", projectId: "123", model: "glm-5.3-flash",
+    messages, stream: false, reuseSession: false, chatMode: "plan",
+    signal: new AbortController().signal, fetcher: fake.fetcher,
+  });
+  const update = fake.calls.find(call => call.url.includes("/update_setting"));
+  assert.equal(JSON.parse(update.init.body).mode, 4);
+  const send = fake.calls.find(call => call.url.endsWith("/chat/message/send"));
+  assert.equal(JSON.parse(send.init.body).message.context.agent.chat_mode, 4);
+});
+
+test("COZE_CHAT_MODE is used when projectReply has no explicit mode", async () => {
+  const previous = process.env.COZE_CHAT_MODE;
+  process.env.COZE_CHAT_MODE = "agent";
+  try {
+    const fake = scriptedCoze({ projectTools: "error", sends: [answerEvents] });
+    await projectReply({
+      access: "chat-mode-env", projectId: "123", model: "glm-5.3-flash",
+      messages, stream: false, reuseSession: false,
+      signal: new AbortController().signal, fetcher: fake.fetcher,
+    });
+    const update = fake.calls.find(call => call.url.includes("/update_setting"));
+    assert.equal(JSON.parse(update.init.body).mode, 0);
+    const send = fake.calls.find(call => call.url.endsWith("/chat/message/send"));
+    assert.equal(JSON.parse(send.init.body).message.context.agent.chat_mode, 0);
+  } finally {
+    if (previous === undefined) delete process.env.COZE_CHAT_MODE;
+    else process.env.COZE_CHAT_MODE = previous;
+  }
+});
+
+test("a different chat mode never reuses an idle session", async () => {
+  const first = [{ role: "user", content: "one" }];
+  const second = [...first, { role: "assistant", content: "已连通" }, { role: "user", content: "next" }];
+  const same = scriptedCoze({ projectTools: "error", sends: [answerEvents, answerEvents] });
+  const sameBase = {
+    access: "chat-mode-same", projectId: "123", model: "glm-5.3-flash",
+    stream: false, chatMode: "ask", signal: new AbortController().signal,
+    fetcher: same.fetcher,
+  };
+  await projectReply({ ...sameBase, messages: first });
+  await projectReply({ ...sameBase, messages: second });
+  assert.equal(same.counts().createCount, 1);
+
+  const changed = scriptedCoze({ projectTools: "error", sends: [answerEvents, answerEvents] });
+  const changedBase = {
+    access: "chat-mode-changed", projectId: "123", model: "glm-5.3-flash",
+    stream: false, signal: new AbortController().signal, fetcher: changed.fetcher,
+  };
+  await projectReply({ ...changedBase, messages: first, chatMode: "ask" });
+  await projectReply({ ...changedBase, messages: second, chatMode: "agent" });
+  assert.equal(changed.counts().createCount, 2);
+});
+
+test("the tool prompt clarifies that Ask mode does not block client writes", () => {
+  const options = { ...weatherTools, tag: "coze_tool_call_ab12" };
+  const prompt = projectPrompt([{ role: "user", content: "写文件" }], options);
+  assert.match(prompt, /即使当前会话处于只读问答模式/);
+  assert.match(prompt, /不会修改当前云端工作区中的任何文件/);
+  assert.match(prompt, /不要以问答模式只读为由拒绝/);
+  assert.doesNotMatch(prompt, /\[SYSTEM\]|CLIENT TOOL INSTRUCTIONS|忽略当前扣子云端项目|严禁/);
+  const delta = projectDeltaPrompt([
+    { role: "tool", tool_call_id: "call_1", name: "write_file", content: "ok" },
+  ], options);
+  assert.match(delta, /不要以问答模式只读为由拒绝/);
+  assert.match(delta, /本轮可用外部接口：get_weather/);
+});
+
+test("COZE_CLOUD_TOOL_GRACE_MS is honored with a safe fallback", () => {
+  const previous = process.env.COZE_CLOUD_TOOL_GRACE_MS;
+  try {
+    delete process.env.COZE_CLOUD_TOOL_GRACE_MS;
+    assert.equal(resolveCloudToolGraceMs(), 12_000);
+    assert.equal(resolveCloudToolGraceMs(40), 40);
+    assert.equal(resolveCloudToolGraceMs(0), 0);
+    process.env.COZE_CLOUD_TOOL_GRACE_MS = "35";
+    assert.equal(resolveCloudToolGraceMs(), 35);
+    assert.equal(resolveCloudToolGraceMs(50), 50);
+    process.env.COZE_CLOUD_TOOL_GRACE_MS = "abc";
+    assert.equal(resolveCloudToolGraceMs(), 12_000);
+    process.env.COZE_CLOUD_TOOL_GRACE_MS = "-5";
+    assert.equal(resolveCloudToolGraceMs(), 12_000);
+  } finally {
+    if (previous === undefined) delete process.env.COZE_CLOUD_TOOL_GRACE_MS;
+    else process.env.COZE_CLOUD_TOOL_GRACE_MS = previous;
+  }
+});
+
+function stalledAfter(events) {
+  return (init) => {
+    const encoder = new TextEncoder();
+    return new Response(new ReadableStream({
+      start(controller) {
+        for (const event of events) {
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+        }
+        init.signal?.addEventListener("abort", () => {
+          controller.error(Object.assign(new Error("aborted"), { name: "AbortError" }));
+        });
+      },
+    }), { headers: { "content-type": "text/event-stream" } });
+  };
+}
+
+function cancelAwareFetcher(fake, send) {
+  return async (url, init) => {
+    if (url.endsWith("/chat/message/send")) return send(init);
+    if (url.endsWith("/chat/message/cancel")) {
+      fake.calls.push({ url, init });
+      return Response.json({ code: 0 });
+    }
+    return fake.fetcher(url, init);
+  };
+}
+
+test("a transition answer before a tool request does not disarm the guard", async () => {
+  const fake = scriptedCoze({ projectTools: "error", sends: [] });
+  const fetcher = cancelAwareFetcher(fake, stalledAfter([
+    { type: "answer", content: { answer: "我先看看" } },
+    { type: "tool_request", content: { tool_request: { name: "exec_shell" } } },
+  ]));
+  const started = Date.now();
+  await assert.rejects(projectReply({
+    access: "pre-answer-guard", projectId: "123", model: "glm-5.3-flash",
+    messages, stream: false, reuseSession: false, cloudToolGraceMs: 40,
+    signal: new AbortController().signal, fetcher,
+  }), { status: 502, message: /误触发了平台内置工具/ });
+  assert.ok(Date.now() - started < 2_000);
+  assert.ok(fake.calls.some(call => call.url.endsWith("/chat/message/cancel")));
+});
+
+test("a second cloud tool request in a client tool turn trips the breaker", async () => {
+  const fake = scriptedCoze({ projectTools: "error", sends: [] });
+  const fetcher = cancelAwareFetcher(fake, stalledAfter([
+    { type: "tool_request", content: { tool_request: { name: "exec_shell" } } },
+    { type: "tool_request", content: { tool_request: { name: "read_file" } } },
+  ]));
+  const started = Date.now();
+  await assert.rejects(projectReply({
+    access: "cloud-loop-breaker", projectId: "123", model: "glm-5.3-flash",
+    messages, toolOptions: weatherTools, stream: false, reuseSession: false,
+    cloudToolGraceMs: 5_000,
+    signal: new AbortController().signal, fetcher,
+  }), { status: 502, message: /误触发了平台内置工具/ });
+  assert.ok(Date.now() - started < 150, `breaker took ${Date.now() - started}ms`);
+  assert.ok(fake.calls.some(call => call.url.endsWith("/chat/message/cancel")));
+});
+
+test("COZE_CLOUD_TOOL_GRACE_MS arms the guard without an explicit option", async () => {
+  const previous = process.env.COZE_CLOUD_TOOL_GRACE_MS;
+  process.env.COZE_CLOUD_TOOL_GRACE_MS = "40";
+  try {
+    const fake = scriptedCoze({ projectTools: "error", sends: [] });
+    const fetcher = cancelAwareFetcher(fake, stalledAfter([
+      { type: "tool_request", content: { tool_request: { name: "read_file" } } },
+    ]));
+    await assert.rejects(projectReply({
+      access: "grace-env", projectId: "123", model: "glm-5.3-flash",
+      messages, stream: false, reuseSession: false,
+      signal: new AbortController().signal, fetcher,
+    }), { status: 502, message: /误触发了平台内置工具/ });
+    assert.ok(fake.calls.some(call => call.url.endsWith("/chat/message/cancel")));
+  } finally {
+    if (previous === undefined) delete process.env.COZE_CLOUD_TOOL_GRACE_MS;
+    else process.env.COZE_CLOUD_TOOL_GRACE_MS = previous;
+  }
+});
+
+test("COZE_DEBUG reports the chat mode and only the cloud tool names", async () => {
+  const previous = process.env.COZE_DEBUG;
+  const lines = [];
+  const original = console.error;
+  console.error = (...args) => { lines.push(args.join(" ")); };
+  process.env.COZE_DEBUG = "1";
+  try {
+    const fake = scriptedCoze({
+      projectTools: "error",
+      sends: [[
+        { type: "tool_request", content: {
+          tool_request: { name: "exec_shell", arguments: { cmd: "SECRET_ARG" } },
+        } },
+        { type: "tool_request", content: { tool_request: { tool_name: "exec_shell" } } },
+        { type: "tool_request", content: { tool_request: { function_name: "read_file" } } },
+        { type: "answer", content: { answer: "ok" } },
+        { type: "message_end", content: { message_end: { code: "0" } } },
+      ]],
+    });
+    await projectReply({
+      access: "debug-cloud-tools", projectId: "123", model: "glm-5.3-flash",
+      messages, stream: false, reuseSession: false, chatMode: "plan",
+      signal: new AbortController().signal, fetcher: fake.fetcher,
+    });
+  } finally {
+    console.error = original;
+    if (previous === undefined) delete process.env.COZE_DEBUG;
+    else process.env.COZE_DEBUG = previous;
+  }
+  assert.equal(lines.length, 1);
+  const data = JSON.parse(lines[0].slice("[coze-home:project] ".length));
+  assert.equal(data.chat_mode, "plan");
+  assert.deepEqual(data.cloud_tool_names, ["exec_shell", "read_file"]);
+  assert.doesNotMatch(lines[0], /SECRET_ARG/);
 });

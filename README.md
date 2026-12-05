@@ -80,11 +80,15 @@ $env:COZE_AUTO_CREATE_PROJECT = "1"
 
 设置环境变量后需要重启 Magpie。
 
-如果只使用原生工具调用通道，可以隐藏所有走云端桥接的模型。
+## 环境变量
 
-```powershell
-$env:COZE_NATIVE_ONLY = "1"
-```
+| 变量 | 说明 |
+| --- | --- |
+| `COZE_CHAT_MODE` | 项目桥接通道的会话模式：`ask`（默认）/ `agent` / `dangerous_confirm` / `plan`，也可写 `0` / `1` / `2` / `4`。 |
+| `COZE_ORG_ID` / `COZE_SPACE_ID` | 指定企业组织或空间 ID；不设置时，个人空间没有项目也会自动扫描企业空间。 |
+| `COZE_CLOUD_TOOL_GRACE_MS` | 云端误触发内置工具后的取消止损等待毫秒数，默认 `12000`，设为 `0` 关闭。 |
+| `COZE_NATIVE_ONLY` | 设为 `1` 时隐藏云端桥接模型，并在推理入口拒绝这类模型的请求。 |
+| `COZE_DEBUG` | 设为 `1` 时输出单行脱敏 JSON 阶段诊断（不含 Token、提示词或项目 ID）。 |
 
 ## 网关调用
 
