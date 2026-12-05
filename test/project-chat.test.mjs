@@ -1481,3 +1481,283 @@ test("COZE_DEBUG reports the chat mode and only the cloud tool names", async () 
   assert.deepEqual(data.cloud_tool_names, ["exec_shell", "read_file"]);
   assert.doesNotMatch(lines[0], /SECRET_ARG/);
 });
+
+test("auto chat mode picks dangerous_confirm for tool turns", () => {
+  const previous = process.env.COZE_CHAT_MODE;
+  try {
+    delete process.env.COZE_CHAT_MODE;
+    assert.deepEqual(resolveChatMode(), { name: "ask", value: 1 });
+    assert.deepEqual(resolveChatMode(undefined, { toolsActive: true }),
+      { name: "dangerous_confirm", value: 2 });
+    assert.deepEqual(resolveChatMode("auto", { toolsActive: true }),
+      { name: "dangerous_confirm", value: 2 });
+    assert.deepEqual(resolveChatMode("AUTO", { toolsActive: false }),
+      { name: "ask", value: 1 });
+    process.env.COZE_CHAT_MODE = "ask";
+    assert.deepEqual(resolveChatMode(undefined, { toolsActive: true }),
+      { name: "ask", value: 1 });
+    process.env.COZE_CHAT_MODE = "agent";
+    assert.deepEqual(resolveChatMode(undefined, { toolsActive: true }),
+      { name: "agent", value: 0 });
+    process.env.COZE_CHAT_MODE = "auto";
+    assert.deepEqual(resolveChatMode(undefined, { toolsActive: true }),
+      { name: "dangerous_confirm", value: 2 });
+    assert.deepEqual(resolveChatMode("ask", { toolsActive: true }),
+      { name: "ask", value: 1 });
+    assert.throws(() => resolveChatMode("sometimes"), {
+      status: 400,
+      message: /auto、ask、agent、dangerous_confirm、plan/,
+    });
+  } finally {
+    if (previous === undefined) delete process.env.COZE_CHAT_MODE;
+    else process.env.COZE_CHAT_MODE = previous;
+  }
+});
+
+test("tool turns send dangerous_confirm while plain text keeps ask", async () => {
+  const previous = process.env.COZE_CHAT_MODE;
+  delete process.env.COZE_CHAT_MODE;
+  try {
+    const plain = scriptedCoze({ projectTools: "error", sends: [answerEvents] });
+    await projectReply({
+      access: "auto-mode-text", projectId: "123", model: "glm-5.3-flash",
+      messages, stream: false, reuseSession: false,
+      signal: new AbortController().signal, fetcher: plain.fetcher,
+    });
+    const plainUpdate = plain.calls.find(call => call.url.includes("/update_setting"));
+    assert.equal(JSON.parse(plainUpdate.init.body).mode, 1);
+    const plainSend = plain.calls.find(call => call.url.endsWith("/chat/message/send"));
+    assert.equal(JSON.parse(plainSend.init.body).message.context.agent.chat_mode, 1);
+
+    const tools = scriptedCoze({ projectTools: "error", sends: [answerEvents] });
+    await projectReply({
+      access: "auto-mode-tools", projectId: "123", model: "glm-5.3-flash",
+      messages, toolOptions: weatherTools, stream: false, reuseSession: false,
+      signal: new AbortController().signal, fetcher: tools.fetcher,
+    });
+    const toolUpdate = tools.calls.find(call => call.url.includes("/update_setting"));
+    assert.equal(JSON.parse(toolUpdate.init.body).mode, 2);
+    const toolSend = tools.calls.find(call => call.url.endsWith("/chat/message/send"));
+    assert.equal(JSON.parse(toolSend.init.body).message.context.agent.chat_mode, 2);
+
+    // An explicit ask setting still wins over the automatic tool policy.
+    process.env.COZE_CHAT_MODE = "ask";
+    const explicit = scriptedCoze({ projectTools: "error", sends: [answerEvents] });
+    await projectReply({
+      access: "auto-mode-explicit", projectId: "123", model: "glm-5.3-flash",
+      messages, toolOptions: weatherTools, stream: false, reuseSession: false,
+      signal: new AbortController().signal, fetcher: explicit.fetcher,
+    });
+    const explicitUpdate = explicit.calls.find(call => call.url.includes("/update_setting"));
+    assert.equal(JSON.parse(explicitUpdate.init.body).mode, 1);
+  } finally {
+    if (previous === undefined) delete process.env.COZE_CHAT_MODE;
+    else process.env.COZE_CHAT_MODE = previous;
+  }
+});
+
+const thinkingOnlyEvents = [
+  { type: "message_start", content: { message_start: {} } },
+  { type: "thinking", content: { thinking: "先想一下" } },
+  { type: "message_end", content: { message_end: { code: "0" } } },
+];
+
+for (const stream of [false, true]) {
+  test(`a thinking-only ${stream ? "stream" : "reply"} is a 502 instead of an empty stop`, async () => {
+    const fake = scriptedCoze({ projectTools: "error", sends: [thinkingOnlyEvents] });
+    if (stream) {
+      const response = await projectReply({
+        access: `thinking-only-${stream}`, projectId: "123", model: "glm-5.3-flash",
+        messages, stream: true, reuseSession: false,
+        signal: new AbortController().signal, fetcher: fake.fetcher,
+      });
+      const body = await response.text();
+      assert.match(body, /仅返回了思考过程/);
+      assert.match(body, /"code":502/);
+      assert.doesNotMatch(body, /"finish_reason":"stop"/);
+    } else {
+      await assert.rejects(projectReply({
+        access: `thinking-only-${stream}`, projectId: "123", model: "glm-5.3-flash",
+        messages, stream: false, reuseSession: false,
+        signal: new AbortController().signal, fetcher: fake.fetcher,
+      }), error => {
+        assert.equal(error.status, 502);
+        assert.match(error.message, /仅返回了思考过程/);
+        return true;
+      });
+    }
+    // The dirty turn is destroyed instead of being pooled.
+    assert.ok(fake.calls.some(call => call.url.endsWith("/conversation-1/delete")));
+    assert.equal(fake.counts().createCount, 1);
+  });
+}
+
+test("thinking followed by a tool call is still a successful reply", async () => {
+  const tags = [];
+  const fake = scriptedCoze({
+    projectTools: "error",
+    sends: [(init) => {
+      const tag = tagOf(promptOf(init));
+      tags.push(tag);
+      return upstream([
+        { type: "message_start", content: { message_start: {} } },
+        { type: "thinking", content: { thinking: "先想" } },
+        { type: "answer", content: {
+          answer: `<${tag}>{"name":"get_weather","arguments":{"city":"北京"}}</${tag}>`,
+        } },
+        { type: "message_end", content: { message_end: { code: "0" } } },
+      ]);
+    }],
+  });
+  const response = await projectReply({
+    access: "thinking-tool", projectId: "123", model: "glm-5.3-flash",
+    messages, toolOptions: weatherTools, stream: false, reuseSession: false,
+    signal: new AbortController().signal, fetcher: fake.fetcher,
+  });
+  const reply = await response.json();
+  assert.equal(reply.choices[0].finish_reason, "tool_calls");
+  assert.equal(reply.choices[0].message.tool_calls[0].function.name, "get_weather");
+  assert.equal(reply.choices[0].message.reasoning_content, "先想");
+});
+
+test("a cloud approval prompt is cancelled at once", async () => {
+  const fake = scriptedCoze({ projectTools: "error", sends: [] });
+  const fetcher = cancelAwareFetcher(fake, stalledAfter([
+    { type: "message_start", content: { message_start: {} } },
+    { type: "tool_confirm", content: { tool_confirm: { id: "approve-1" } } },
+  ]));
+  const started = Date.now();
+  await assert.rejects(projectReply({
+    access: "cloud-confirm", projectId: "123", model: "glm-5.3-flash",
+    messages, stream: false, reuseSession: false, cloudToolGraceMs: 5_000,
+    signal: new AbortController().signal, fetcher,
+  }), error => {
+    assert.equal(error.status, 502);
+    assert.notEqual(error.status, 499);
+    assert.match(error.message, /审批确认/);
+    return true;
+  });
+  assert.ok(Date.now() - started < 150);
+  assert.ok(fake.calls.some(call => call.url.endsWith("/chat/message/cancel")));
+  assert.ok(fake.calls.some(call => call.url.endsWith("/conversation-1/delete")));
+});
+
+test("a cloud approval prompt on a reused session is not rebuilt", async () => {
+  let sends = 0;
+  const fake = scriptedCoze({ projectTools: "error", sends: [answerEvents] });
+  const fetcher = async (url, init) => {
+    if (url.endsWith("/chat/message/send")) {
+      sends += 1;
+      if (sends > 1) {
+        fake.calls.push({ url, init });
+        return stalledAfter([
+          { type: "message_start", content: { message_start: {} } },
+          { type: "waiting_confirm", content: { waiting_confirm: {} } },
+        ])(init);
+      }
+    }
+    if (url.endsWith("/chat/message/cancel")) {
+      fake.calls.push({ url, init });
+      return Response.json({ code: 0 });
+    }
+    return fake.fetcher(url, init);
+  };
+  const first = [{ role: "user", content: "开始" }];
+  await projectReply({
+    access: "cloud-confirm-reuse", projectId: "123", model: "glm-5.3-flash",
+    messages: first, stream: false,
+    signal: new AbortController().signal, fetcher,
+  });
+  await assert.rejects(projectReply({
+    access: "cloud-confirm-reuse", projectId: "123", model: "glm-5.3-flash",
+    messages: [...first, { role: "assistant", content: "已连通" }, { role: "user", content: "继续" }],
+    stream: false, cloudToolGraceMs: 5_000,
+    signal: new AbortController().signal, fetcher,
+  }), { status: 502, message: /审批确认/ });
+  assert.equal(fake.counts().createCount, 1);
+  assert.equal(sends, 2);
+  assert.ok(fake.calls.some(call => call.url.endsWith("/chat/message/cancel")));
+});
+
+test("COZE_DEBUG records cloud approval events", async () => {
+  const previous = process.env.COZE_DEBUG;
+  const lines = [];
+  const original = console.error;
+  console.error = (...args) => { lines.push(args.join(" ")); };
+  process.env.COZE_DEBUG = "1";
+  try {
+    const fake = scriptedCoze({ projectTools: "error", sends: [] });
+    const fetcher = cancelAwareFetcher(fake, stalledAfter([
+      { type: "message_start", content: { message_start: {} } },
+      { type: "tool_confirm", content: { tool_confirm: { id: "approve-2" } } },
+    ]));
+    await assert.rejects(projectReply({
+      access: "cloud-confirm-debug", projectId: "123", model: "glm-5.3-flash",
+      messages, stream: false, reuseSession: false, cloudToolGraceMs: 5_000,
+      signal: new AbortController().signal, fetcher,
+    }), { status: 502 });
+  } finally {
+    console.error = original;
+    if (previous === undefined) delete process.env.COZE_DEBUG;
+    else process.env.COZE_DEBUG = previous;
+  }
+  assert.equal(lines.length, 1);
+  const data = JSON.parse(lines[0].slice("[coze-home:project] ".length));
+  assert.equal(data.cloud_confirm_events, 1);
+  assert.equal(data.status, "error");
+});
+
+test("an unknown internal event without any answer is a clear 502", async () => {
+  const fake = scriptedCoze({
+    projectTools: "error",
+    sends: [[
+      { type: "message_start", content: { message_start: {} } },
+      { type: "custom_internal_event", content: { custom_internal_event: {} } },
+      { type: "message_end", content: { message_end: { code: "0" } } },
+    ]],
+  });
+  await assert.rejects(projectReply({
+    access: "unknown-internal", projectId: "123", model: "glm-5.3-flash",
+    messages, stream: false, reuseSession: false,
+    signal: new AbortController().signal, fetcher: fake.fetcher,
+  }), error => {
+    assert.equal(error.status, 502);
+    assert.match(error.message, /仅返回了思考过程或平台内部事件/);
+    return true;
+  });
+  assert.ok(fake.calls.some(call => call.url.endsWith("/conversation-1/delete")));
+});
+
+test("an approval prompt with the guard disabled still fails without a rebuild", async () => {
+  let sends = 0;
+  const fake = scriptedCoze({ projectTools: "error", sends: [answerEvents] });
+  const fetcher = async (url, init) => {
+    if (url.endsWith("/chat/message/send")) {
+      sends += 1;
+      if (sends > 1) {
+        fake.calls.push({ url, init });
+        return upstream([
+          { type: "message_start", content: { message_start: {} } },
+          { type: "tool_confirm", content: { tool_confirm: { id: "approve-3" } } },
+          { type: "message_end", content: { message_end: { code: "0" } } },
+        ]);
+      }
+    }
+    return fake.fetcher(url, init);
+  };
+  const first = [{ role: "user", content: "开始" }];
+  await projectReply({
+    access: "confirm-grace-zero", projectId: "123", model: "glm-5.3-flash",
+    messages: first, stream: false,
+    signal: new AbortController().signal, fetcher,
+  });
+  await assert.rejects(projectReply({
+    access: "confirm-grace-zero", projectId: "123", model: "glm-5.3-flash",
+    messages: [...first, { role: "assistant", content: "已连通" }, { role: "user", content: "继续" }],
+    stream: false, cloudToolGraceMs: 0,
+    signal: new AbortController().signal, fetcher,
+  }), { status: 502, message: /审批确认/ });
+  assert.equal(fake.counts().createCount, 1);
+  assert.equal(sends, 2);
+  assert.ok(fake.calls.some(call => call.url.endsWith("/conversation-1/delete")));
+});

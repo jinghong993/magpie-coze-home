@@ -37,16 +37,23 @@ function debugEnabled() {
 
 /**
  * Resolve the project conversation mode from an explicit option, the
- * COZE_CHAT_MODE environment variable, or the default ask mode.
+ * COZE_CHAT_MODE environment variable, or the automatic policy.
  * @param override - the mode passed to projectReply, if any.
+ * @param options - toolsActive selects dangerous_confirm for auto mode.
  * @returns the mode name and the numeric value sent to Coze.
  */
-export function resolveChatMode(override) {
+export function resolveChatMode(override, options = {}) {
+  const toolsActive = options?.toolsActive === true;
   const explicit = override === undefined || override === null
     ? "" : String(override).trim();
-  const raw = explicit || String(process.env.COZE_CHAT_MODE || "").trim();
-  if (!raw) return { ...DEFAULT_CHAT_MODE };
+  const raw = explicit || String(process.env.COZE_CHAT_MODE || "").trim() || "auto";
   const lowered = raw.toLowerCase();
+  if (lowered === "auto") {
+    // Tool turns need a mode that lets the model ask for file and command
+    // writes instead of refusing with "this is read-only ask mode".
+    const name = toolsActive ? "dangerous_confirm" : DEFAULT_CHAT_MODE.name;
+    return { ...CHAT_MODES.find(mode => mode.name === name) };
+  }
   const named = CHAT_MODES.find(mode => mode.name === lowered);
   if (named) return { ...named };
   if (/^\d+$/.test(raw)) {
@@ -55,7 +62,7 @@ export function resolveChatMode(override) {
     if (numeric) return { ...numeric };
   }
   throw new CozeError(
-    "COZE_CHAT_MODE 只支持 ask、agent、dangerous_confirm、plan（或 0/1/2/4）。",
+    "COZE_CHAT_MODE 只支持 auto、ask、agent、dangerous_confirm、plan（或 0/1/2/4）。",
     400,
   );
 }
@@ -684,9 +691,20 @@ function cloudToolTimeoutError() {
   );
 }
 
+// dangerous_confirm lets the model ask for local writes, but it can also stop
+// on a cloud-side approval prompt. An API caller can never click that button,
+// so the turn is cancelled instead of waiting forever.
+function cloudConfirmError() {
+  return new CozeError(
+    "扣子云端代理请求了网页端审批确认，已主动取消，请重试或切换到原生工具调用模型。",
+    502,
+  );
+}
+
 // The cloud tool timeout is checked before the abort detection, because the
 // abort is the consequence of the cancel and not a client cancellation.
 function projectError(cause, stats) {
+  if (stats?.cloudConfirmEvents > 0) return cloudConfirmError();
   if (stats?.cloudToolTimedOut) return cloudToolTimeoutError();
   return safeError(cause);
 }
@@ -774,6 +792,13 @@ async function* observeEvents(events, stats, hooks = {}) {
         }
         hooks.onToolRequest?.();
       }
+      // A cloud approval prompt can only be answered by clicking a web page,
+      // which an API caller can never do, so the turn is stopped right away.
+      if (type && !NORMAL_EVENT_TYPES.has(type) && CLOUD_CONFIRM_EVENT.test(type)) {
+        stats.dirty = true;
+        stats.cloudConfirmEvents += 1;
+        hooks.onCloudConfirm?.();
+      }
       if (type === "thinking") {
         stats.thinkingChars += String(event?.content?.thinking ?? "").length;
       }
@@ -832,14 +857,41 @@ function replyDelta(event) {
   return null;
 }
 
-function emptyReplyError(stats) {
+// Platform events that belong to the normal reply flow. Anything else that
+// arrives is an internal event the client cannot act on.
+const NORMAL_EVENT_TYPES = new Set([
+  "message_start", "message_end", "thinking", "answer", "error",
+  "message_enqueued", "ack", "context", "setting_changed",
+  "conversation_changed", "session_changed", "queue_changed",
+  "tool_request", "tool_process", "tool_response",
+]);
+
+const CLOUD_CONFIRM_EVENT = /(?:confirm|approv|interrupt|permission|wait_?input)/i;
+
+function hasInternalOnlyEvents(stats) {
+  return Object.keys(stats.seenEvents).some(type => !NORMAL_EVENT_TYPES.has(type));
+}
+
+// A reasoning-only turn is not a reply. Some models stream a long thinking
+// block and then stop with no visible text and no tool call, which used to be
+// handed to the client as a successful empty answer.
+function emptyVisibleReplyError(stats) {
+  if (stats.cloudConfirmEvents > 0) return cloudConfirmError();
   if (stats.cloudToolTimedOut) return cloudToolTimeoutError();
-  return stats.internalToolRequests > 0
-    ? new CozeError(
+  if (stats.internalToolRequests > 0) {
+    return new CozeError(
       "扣子云端代理误触发了平台内置工具，未返回客户端回复，请重试。",
       502,
-    )
-    : new CozeError("扣子扩展模型未返回文本。", 502);
+    );
+  }
+  if (stats.thinkingChars > 0 || hasInternalOnlyEvents(stats)) {
+    return new CozeError(
+      "扣子扩展模型仅返回了思考过程或平台内部事件，未输出可见回复或工具调用，"
+      + "请重试（或设置 COZE_CHAT_MODE=dangerous_confirm）。",
+      502,
+    );
+  }
+  return new CozeError("扣子扩展模型未返回文本。", 502);
 }
 
 function openStream(events, {
@@ -869,7 +921,6 @@ function openStream(events, {
   const body = new ReadableStream({
     async start(controller) {
       let emittedFinish = false;
-      let hasContent = false;
       let heartbeatTimer;
       let closed = false;
       const clearHeartbeat = () => {
@@ -917,13 +968,11 @@ function openStream(events, {
             for (const parsed of parser.push(String(event.content?.answer ?? ""))) {
               if (parsed.type === "text") {
                 result.content += parsed.text;
-                hasContent = true;
                 write(chunk({
                   id, created, model, delta: { content: parsed.text },
                 }));
               } else {
                 result.toolCalls.push(parsed.call);
-                hasContent = true;
                 write(chunk({
                   id, created, model, delta: { tool_calls: [parsed.call] },
                 }));
@@ -933,7 +982,6 @@ function openStream(events, {
             const delta = replyDelta(event);
             if (delta) {
               if (delta.content) result.content += delta.content;
-              hasContent = true;
               write(chunk({ id, created, model, delta }));
             }
           }
@@ -943,21 +991,21 @@ function openStream(events, {
               if (parsed.type === "text") {
                 if (!parsed.text) continue;
                 result.content += parsed.text;
-                hasContent = true;
                 write(chunk({
                   id, created, model, delta: { content: parsed.text },
                 }));
               } else {
                 result.toolCalls.push(parsed.call);
-                hasContent = true;
                 write(chunk({
                   id, created, model, delta: { tool_calls: [parsed.call] },
                 }));
               }
             }
-            if (stats.internalToolRequests > 0
-                && !stats.hasAnswerText && !result.toolCalls.length) {
-              throw emptyReplyError(stats);
+            // A reasoning-only stream has no visible output, so it must not
+            // become a successful empty reply with finish_reason "stop".
+            if (!result.content.trim() && !result.toolCalls.length) {
+              stats.dirty = true;
+              throw emptyVisibleReplyError(stats);
             }
             write(chunk({
               id, created, model, delta: {},
@@ -972,8 +1020,9 @@ function openStream(events, {
         if (!emittedFinish) {
           throw new CozeError("扣子扩展模型在回复完成前断开了连接。", 502);
         }
-        if (!hasContent) {
-          throw emptyReplyError(stats);
+        if (!result.content.trim() && !result.toolCalls.length) {
+          stats.dirty = true;
+          throw emptyVisibleReplyError(stats);
         }
         result.completed = true;
         // Do not wait for the conversation delete before [DONE]; the pool
@@ -1022,7 +1071,6 @@ async function collectReply(events, model, parser, stats) {
   let reasoning = "";
   let usage;
   let ended = false;
-  let hasContent = false;
   const toolCalls = [];
   for await (const event of events) {
     const error = eventError(event);
@@ -1031,21 +1079,17 @@ async function collectReply(events, model, parser, stats) {
       for (const parsed of parser.push(String(event.content?.answer ?? ""))) {
         if (parsed.type === "text") {
           content += parsed.text;
-          hasContent = true;
         } else {
           toolCalls.push(parsed.call);
-          hasContent = true;
         }
       }
     } else {
       const delta = replyDelta(event);
       if (delta?.reasoning_content) {
         reasoning += delta.reasoning_content;
-        hasContent = true;
       }
       if (delta?.content) {
         content += delta.content;
-        hasContent = true;
       }
     }
     if (event.type === "message_end") {
@@ -1054,20 +1098,23 @@ async function collectReply(events, model, parser, stats) {
       for (const parsed of parser?.flush() ?? []) {
         if (parsed.type === "text") {
           content += parsed.text;
-          hasContent = true;
         } else {
           toolCalls.push(parsed.call);
-          hasContent = true;
         }
       }
-      if (stats.internalToolRequests > 0
-          && !stats.hasAnswerText && !toolCalls.length) {
-        throw emptyReplyError(stats);
+      // Thinking alone is not a reply; a turn with no visible text and no
+      // tool call is an upstream failure, not a successful empty answer.
+      if (!content.trim() && !toolCalls.length) {
+        stats.dirty = true;
+        throw emptyVisibleReplyError(stats);
       }
     }
   }
   if (!ended) throw new CozeError("扣子扩展模型在回复完成前断开了连接。", 502);
-  if (!hasContent) throw emptyReplyError(stats);
+  if (!content.trim() && !toolCalls.length) {
+    stats.dirty = true;
+    throw emptyVisibleReplyError(stats);
+  }
   const message = { role: "assistant", content: content || (toolCalls.length ? null : "") };
   if (reasoning) message.reasoning_content = reasoning;
   if (toolCalls.length) {
@@ -1104,7 +1151,8 @@ async function acceptedEvents(events, stats) {
     if (error) throw error;
     if (replyDelta(event)) hasContent = true;
     if (event?.type === "message_end" && !hasContent) {
-      throw emptyReplyError(stats);
+      stats.dirty = true;
+      throw emptyVisibleReplyError(stats);
     }
     if (firstContentEvent(event)) return event;
   }
@@ -1139,7 +1187,8 @@ async function acceptedEventsWithin(events, graceMs, stats) {
     if (error) throw error;
     if (replyDelta(event)) hasContent = true;
     if (event?.type === "message_end" && !hasContent) {
-      throw emptyReplyError(stats);
+      stats.dirty = true;
+      throw emptyVisibleReplyError(stats);
     }
     if (firstContentEvent(event)) return { event };
   }
@@ -1180,11 +1229,13 @@ export async function projectReply({
 }) {
   const started = Date.now();
   const callerFetcher = fetcher;
-  const mode = resolveChatMode(chatMode);
+  const baseTools = toolOptions?.active ? toolOptions : null;
+  const mode = resolveChatMode(chatMode, { toolsActive: Boolean(baseTools) });
   const effectiveGraceMs = resolveCloudToolGraceMs(cloudToolGraceMs);
   const stats = {
     seenEvents: {},
     internalToolRequests: 0,
+    cloudConfirmEvents: 0,
     thinkingChars: 0,
     answerChars: 0,
     hasAnswerText: false,
@@ -1223,6 +1274,7 @@ export async function projectReply({
         answer_chars: stats.answerChars,
         parsed_calls: result.toolCalls.length,
         internal_tool_requests: stats.internalToolRequests,
+        cloud_confirm_events: stats.cloudConfirmEvents,
         chat_mode: mode.name,
         nonce_mismatches: parser?.nonceMismatches ?? 0,
         cloud_tool_timed_out: stats.cloudToolTimedOut,
@@ -1236,7 +1288,6 @@ export async function projectReply({
     }
   };
 
-  const baseTools = toolOptions?.active ? toolOptions : null;
   const key = sessionKey(access, projectId, model, toolOptions, mode.value);
   const leased = reuseSession ? leaseSession(key, messages) : null;
   reused = Boolean(leased);
@@ -1396,6 +1447,9 @@ export async function projectReply({
         onToolRequest: armCloudToolTimer,
         onAnswer: clearCloudToolTimer,
         onEnd: clearCloudToolTimer,
+        onCloudConfirm: () => {
+          if (effectiveGraceMs) tripCloudToolBreaker();
+        },
       });
       if (stream) {
         accepted = await acceptedEventsWithin(events, firstEventGraceMs, stats);
@@ -1417,7 +1471,8 @@ export async function projectReply({
       // A cloud tool timeout is a server fault, so the dirty session is
       // destroyed instead of being rebuilt for another long wait.
       const retryable = ![401, 403, 429, 499].includes(Number(error?.status))
-        && !stats.cloudToolTimedOut;
+        && !stats.cloudToolTimedOut
+        && !stats.cloudConfirmEvents;
       if (usingLease && !fallback && !signal?.aborted && retryable) {
         fallback = true;
         reused = false;
@@ -1432,6 +1487,7 @@ export async function projectReply({
         // A freshly created session must not inherit that dirty state.
         stats.seenEvents = {};
         stats.internalToolRequests = 0;
+        stats.cloudConfirmEvents = 0;
         stats.thinkingChars = 0;
         stats.answerChars = 0;
         stats.hasAnswerText = false;
