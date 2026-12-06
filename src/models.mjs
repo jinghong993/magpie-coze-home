@@ -13,6 +13,14 @@ export function upstreamModelId(id) {
   return modelAliases.get(id) ?? id;
 }
 
+export function catalogModelId(id) {
+  if (modelRoutes.has(id) || modelAliases.has(id)) return id;
+  for (const [catalogId, upstreamId] of modelAliases) {
+    if (upstreamId === id) return catalogId;
+  }
+  return id;
+}
+
 function projectCacheKey(access, orgId, spaceId) {
   return `${access}\0${orgId}\0${spaceId}`;
 }
@@ -522,5 +530,6 @@ export async function directModels(access, signal, options = {}) {
 
 export function routeOfModel(id) {
   return modelRoutes.get(id)
+    ?? modelRoutes.get(catalogModelId(id))
     ?? (/^doubao-seed-2-[0-9]-.+\d{6}$/.test(id) ? "integration" : "project");
 }

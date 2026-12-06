@@ -1,6 +1,6 @@
 {
   "name": "magpie-coze-home",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "description": "在 Magpie 中登录扣子中国站账号，动态刷新全部可用模型且不写入网页主对话",
   "type": "module",
   "main": "./index.mjs",

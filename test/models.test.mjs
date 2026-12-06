@@ -3,8 +3,8 @@ import test from "node:test";
 import { directReply } from "../src/home.mjs";
 import { inference, readInferenceModels } from "../src/inference.mjs";
 import {
-  candidateProjects, directModels, resolveProject, resolveProjectScope, routeOfModel,
-  upstreamModelId,
+  candidateProjects, catalogModelId, directModels, resolveProject, resolveProjectScope,
+  routeOfModel, upstreamModelId,
 } from "../src/models.mjs";
 
 const signal = new AbortController().signal;
@@ -284,7 +284,10 @@ test("native integration models upgrade the route and keep their project alias",
   });
   assert.deepEqual([...models.keys()], ["seed-2.1-turbo-paid", "doubao-seed-2-0-pro-260215"]);
   assert.equal(routeOfModel("seed-2.1-turbo-paid"), "integration");
+  assert.equal(routeOfModel("doubao-seed-2-1-turbo-260628"), "integration");
   assert.equal(routeOfModel("doubao-seed-2-0-pro-260215"), "integration");
+  assert.equal(catalogModelId("doubao-seed-2-1-turbo-260628"), "seed-2.1-turbo-paid");
+  assert.equal(catalogModelId("seed-2.1-turbo-paid"), "seed-2.1-turbo-paid");
   assert.equal(upstreamModelId("seed-2.1-turbo-paid"), "doubao-seed-2-1-turbo-260628");
   assert.equal(upstreamModelId("doubao-seed-2-0-pro-260215"), "doubao-seed-2-0-pro-260215");
   assert.equal(models.get("seed-2.1-turbo-paid").name, "Doubao-Seed-2.1-turbo");
@@ -666,4 +669,79 @@ test("COZE_NATIVE_ONLY rejects a project model at the reply entry", async () => 
     if (previous === undefined) delete process.env.COZE_NATIVE_ONLY;
     else process.env.COZE_NATIVE_ONLY = previous;
   }
+});
+
+test("upstream IDs of merged native aliases resolve to integration and work under COZE_NATIVE_ONLY", async () => {
+  const catalogFetcher = async (url) => {
+    if (url.endsWith("/get_vibe_project")) {
+      return Response.json({ code: 0, data: { project_info: {
+        project_type: 9, space_id: "7000000000000000009", project_id: 123,
+      } } });
+    }
+    if (url.endsWith("/v1/api/project/model_list")) {
+      return Response.json({ code: 0, model_list: [
+        projectRow("seed-2.1-turbo-paid", "Doubao-Seed-2.1-turbo"),
+        projectRow("cn-a", "视觉一号"),
+      ] });
+    }
+    return Response.json({ code: 0, data: { model_info_list: [
+      row("doubao-seed-2-1-turbo-260628", "Doubao-Seed-2.1-turbo"),
+      row("cn-dup", "视觉一号"),
+    ] } });
+  };
+  await directModels("upstream-alias-access", signal, { projectId: "123", fetcher: catalogFetcher });
+  assert.equal(catalogModelId("doubao-seed-2-1-turbo-260628"), "seed-2.1-turbo-paid");
+  assert.equal(catalogModelId("cn-dup"), "cn-a");
+  assert.equal(routeOfModel("cn-dup"), "integration");
+  assert.equal(upstreamModelId("cn-dup"), "cn-dup");
+
+  const previous = process.env.COZE_NATIVE_ONLY;
+  process.env.COZE_NATIVE_ONLY = "1";
+  try {
+    const sent = [];
+    const invoke = ({ access, projectId, body, signal: innerSignal }) => inference({
+      access, projectId, body, signal: innerSignal,
+      fetcher: async (_url, init) => {
+        sent.push(JSON.parse(init.body));
+        return new Response(
+          'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'
+          + "data: [DONE]\n\n",
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      },
+    });
+    for (const upstreamId of ["doubao-seed-2-1-turbo-260628", "cn-dup"]) {
+      const response = await directReply({
+        access: "upstream-alias-access",
+        body: { model: upstreamId, stream: false, messages: [{ role: "user", content: "hi" }] },
+        signal,
+        project: async () => "123",
+        invoke,
+      });
+      const data = await response.json();
+      assert.equal(data.model, upstreamId);
+    }
+    assert.deepEqual(sent.map(item => item.model), ["doubao-seed-2-1-turbo-260628", "cn-dup"]);
+  } finally {
+    if (previous === undefined) delete process.env.COZE_NATIVE_ONLY;
+    else process.env.COZE_NATIVE_ONLY = previous;
+  }
+
+  // A subsequent refresh that drops the alias clears its reverse lookup too.
+  await directModels("upstream-alias-cleared", signal, {
+    projectId: "123",
+    fetcher: async (url) => {
+      if (url.endsWith("/get_vibe_project")) {
+        return Response.json({ code: 0, data: { project_info: {
+          project_type: 9, space_id: "7000000000000000009", project_id: 123,
+        } } });
+      }
+      if (url.endsWith("/v1/api/project/model_list")) {
+        return Response.json({ code: 0, model_list: [projectRow("cn-a", "视觉一号")] });
+      }
+      return Response.json({ code: 0, data: { model_info_list: [] } });
+    },
+  });
+  assert.equal(catalogModelId("cn-dup"), "cn-dup");
+  assert.equal(routeOfModel("cn-dup"), "project");
 });
